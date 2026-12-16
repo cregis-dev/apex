@@ -6,6 +6,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tracing::info;
 
+mod admin;
+#[allow(unused_imports)] // the bin target only uses part of this surface
+pub use admin::{
+    AdminCredential, AdminInvite, AdminRole, AdminStoreError, AdminUser, MAX_PASSKEYS_PER_USER,
+    NewCredential, to_hex, validate_admin_email,
+};
+
 pub struct Database {
     /// Single writer connection: all INSERT/DELETE and the gemini replay
     /// read-then-touch go through here.
@@ -251,6 +258,9 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_usage_session_key ON usage_records(team_id, session_key)",
             [],
         );
+
+        // Control-plane administrators (passkeys, invites, sessions).
+        conn.execute_batch(admin::ADMIN_SCHEMA)?;
 
         // Separate read connection (WAL snapshot reads don't block the writer).
         // query_only guards against an accidental write slipping onto this path.

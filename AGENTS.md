@@ -30,7 +30,7 @@ Apex Gateway 是一个 Rust 编写的 AI API 网关，支持多提供商路由�
 | `src/middleware/ratelimit.rs` | 速率限制 |
 | `src/middleware/policy.rs` | 团队策略（允许的路由/模型）校验 |
 | `src/middleware/compliance.rs` | 合规检查 |
-| `src/database.rs` | SQLite 存储层（用量记录、rollup、保留策略） |
+| `src/database.rs` | SQLite 存储层（用量记录、rollup、保留策略）；`src/database/admin.rs` 为控制面管理员 / Passkey / 邀请 / 会话表 |
 | `src/usage.rs` | 用量与成本统计 |
 | `src/request_hash.rs` | 请求指纹（行为画像用） |
 | `src/compliance.rs` | 合规规则实现 |
@@ -45,9 +45,9 @@ Apex Gateway 是一个 Rust 编写的 AI API 网关，支持多提供商路由�
 
 ### `src/server/` 结构
 
-`src/server.rs` 原本是单个 7000+ 行文件，现已按职责拆开。对模块外只暴露
+`src/server.rs` 原本是单个 7000+ 行文件，现已按职责拆开。对 crate 外部只暴露
 `AppState`、`build_app`、`build_state`、`run_server`、`MAX_REQUEST_BODY_BYTES`
-和 `error_response` 六项，其余都是模块内部实现。
+和 `error_response` 六项（另向 crate 内部暴露 `authenticate_admin_with` 与 `invite_link`），其余都是模块内部实现。
 
 | 模块 | 说明 |
 |------|------|
@@ -55,12 +55,13 @@ Apex Gateway 是一个 Rust 编写的 AI API 网关，支持多提供商路由�
 | `proxy.rs` | 协议入口（OpenAI / Anthropic / Gemini 原生）与 `/v1/models` |
 | `pipeline.rs` | 共享请求管线：选通道、重试与 fallback、协议转换、流式转发、用量记账 |
 | `gemini_route.rs` | Gemini 原生路径校验与路由键解析（仅有 e2e 覆盖，无单测） |
-| `admin/` | `/admin/*` CRUD，按实体分文件：`teams` / `channels` / `routers` / `api_keys` |
+| `admin/` | `/admin/*` CRUD，按实体分文件：`teams` / `channels` / `routers` / `api_keys`；`admins` 为管理员与邀请管理（只认 Passkey 会话，除成员列表外均需 Owner，不走 `commit_config`） |
+| `admin_auth/` | 控制面管理员 Passkey（WebAuthn）：`/api/cp/auth/*` 登录、首次初始化、邀请兑换、自助 Passkey；会话 Cookie 与 CSRF 校验 |
 | `config_store.rs` | **admin/API** 配置改动的唯一入口：`commit_config` 校验 → 落盘 → 成功后才换内存。注意这不覆盖全部写入：热重载是反向的（磁盘 → 内存，见 `mod.rs` 的 `watch_config`，不落盘也不走 `commit_config`），CLI 子命令则直接调 `config::save_config` |
 | `cp.rs` | 控制面专用接口：provider 模板、计价、info、日志流（平铺模块，内嵌 `providers.json` 的相对路径依赖此深度） |
 | `api.rs` | `/api/usage`、`/api/metrics*` 读接口 |
 | `dashboard/` | 看板聚合：`sections` / `cost` / `behavior`，基本是对用量记录的纯变换 |
-| `auth.rs` | `global.auth_keys` 校验（团队级 key 在 `middleware/auth.rs`） |
+| `auth.rs` | 管理面鉴权 `authenticate_admin`：Passkey 会话 Cookie → `global.auth_keys` admin key → 开放模式（无 key 且无管理员）；模型代理用的 `enforce_global_key` 只认 key（团队级 key 在 `middleware/auth.rs`） |
 | `errors.rs` | 按上游协议成形的错误体 |
 | `request_utils.rs` | 请求体检查、trace id 提取、超时解析等小工具 |
 | `test_fixtures.rs` | `#[cfg(test)]` 共享夹具：配置/数据库/测试替身与 `AppState` 构造 |
@@ -92,7 +93,13 @@ Apex Gateway 是一个 Rust 编写的 AI API 网关，支持多提供商路由�
 ### 4. 控制面 (Control Plane)
 `cp/` 下的 React SPA，由网关在 `/cp/` 提供。涵盖总览、Live Tail、用量记录、
 日志、通道/路由/计费/限流配置与团队管理。配置的增删改全部走 `/admin/*`；
-`/api/cp/*` 目前只有只读接口（`provider-templates`、`info`、`logs/stream`）。
+`/api/cp/*` 除只读接口（`provider-templates`、`info`、`logs/stream`）外，还有
+`/api/cp/auth/*` 管理员 Passkey 登录接口。
+
+控制面登录使用**邮箱 + Passkey**（Owner / Admin 两种角色，存于 SQLite，不在
+`config.json`）。系统无管理员时用 admin key 在网页上绑定第一个 Owner，或用
+`apex admin invite` 生成链接；之后由 Owner 在 Administrators 页面生成一次性邀请链接。
+admin key 仍可调用 `/admin/*` 等机器接口，但不能管理管理员。
 写入会落盘到 `config.json` 并被热重载接管。
 
 > 注：MCP (Model Context Protocol) 相关能力已下线，代码中不再有 `src/mcp/`。
@@ -115,7 +122,7 @@ apex --config config.json gateway start -d
 apex --config config.json gateway stop
 ```
 
-其他常用子命令：`init`、`config`、`channel`、`router`、`team`、`status`、
+其他常用子命令：`init`、`config`、`channel`、`router`、`team`、`admin`、`status`、
 `logs`、`service`、`upgrade`。
 
 ## 测试

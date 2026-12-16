@@ -1,25 +1,27 @@
-const KEY = 'apex_cp_token'
+/**
+ * Control-plane authentication helpers.
+ *
+ * Administrators sign in with a passkey; the gateway then sets an HttpOnly
+ * session cookie that the browser sends automatically, so the SPA never holds
+ * a long-lived secret.
+ */
 
-export function getToken(): string | null {
-  return sessionStorage.getItem(KEY) ?? localStorage.getItem(KEY)
+const LEGACY_KEY = 'apex_cp_token'
+
+// Earlier versions persisted the admin key in web storage. Drop it.
+try {
+  localStorage.removeItem(LEGACY_KEY)
+  sessionStorage.removeItem(LEGACY_KEY)
+} catch {
+  // Storage can be unavailable (privacy modes); nothing to clean then.
 }
 
-export function setToken(token: string, persist: boolean) {
-  if (persist) {
-    localStorage.setItem(KEY, token)
-    sessionStorage.removeItem(KEY)
-  } else {
-    sessionStorage.setItem(KEY, token)
-    localStorage.removeItem(KEY)
-  }
+const LAST_EMAIL = 'apex_cp_last_email'
+
+export function rememberEmail(email: string) {
+  try { localStorage.setItem(LAST_EMAIL, email) } catch { /* ignore */ }
 }
 
-export function clearToken() {
-  sessionStorage.removeItem(KEY)
-  localStorage.removeItem(KEY)
-}
-
-export function authHeaders(): Record<string, string> {
-  const t = getToken()
-  return t ? { Authorization: `Bearer ${t}` } : {}
+export function lastEmail(): string {
+  try { return localStorage.getItem(LAST_EMAIL) ?? '' } catch { return '' }
 }

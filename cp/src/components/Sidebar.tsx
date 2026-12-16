@@ -3,7 +3,7 @@ import { NavLink, useLocation } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
 import Icon, { type IconName } from './Icon.tsx'
 import { api } from '../lib/api.ts'
-import { clearToken } from '../lib/auth.ts'
+import { useSession } from '../lib/session.ts'
 
 interface NavItem {
   id: string
@@ -51,6 +51,7 @@ const NAV: NavSection[] = [
   {
     section: 'Platform',
     items: [
+      { id: 'admins', label: 'Administrators', icon: 'users' },
       { id: 'settings', label: 'Settings', icon: 'settings' },
     ],
   },
@@ -75,9 +76,13 @@ export default function Sidebar() {
     return () => window.removeEventListener('mousedown', handler)
   }, [menuOpen])
 
+  const { status, signOut: endSession } = useSession()
+  const me = status.me
+  const initials = me ? me.email.slice(0, 2).toUpperCase() : 'AP'
+
   function signOut() {
-    clearToken()
-    window.location.reload()
+    setMenuOpen(false)
+    void endSession()
   }
 
   return (
@@ -180,6 +185,23 @@ export default function Sidebar() {
                 {info.channels} channels · {info.routers} routers · {info.teams} users
               </div>
             )}
+            {me && (
+            <button
+              type="button"
+              onClick={() => { setMenuOpen(false); window.location.hash = '#/profile' }}
+              style={{
+                display: 'flex', alignItems: 'center', gap: 8, width: '100%',
+                padding: '7px 10px', borderRadius: 'var(--r-sm)', border: 'none',
+                background: 'transparent', color: 'var(--ink)', fontSize: 13,
+                cursor: 'pointer', textAlign: 'left',
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--surface-2)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <Icon name="key" size={13} style={{ color: 'var(--muted)' }} />
+              Profile
+            </button>
+            )}
             <button
               type="button"
               onClick={() => { setMenuOpen(false); window.location.hash = '#/settings' }}
@@ -195,6 +217,7 @@ export default function Sidebar() {
               <Icon name="settings" size={13} style={{ color: 'var(--muted)' }} />
               Settings
             </button>
+            {me && (
             <button
               type="button"
               onClick={signOut}
@@ -210,6 +233,7 @@ export default function Sidebar() {
               <Icon name="external" size={13} />
               Sign out
             </button>
+            )}
           </div>
         )}
 
@@ -236,7 +260,7 @@ export default function Sidebar() {
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               color: '#fff', fontSize: 11, fontWeight: 600,
             }}>
-              AP
+              {initials}
             </div>
             <span
               title={info ? 'Gateway online' : 'Connecting…'}
@@ -253,13 +277,13 @@ export default function Sidebar() {
               fontSize: 13, fontWeight: 600, color: 'var(--ink)',
               overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             }}>
-              Apex Gateway
+              {me ? me.email : 'Apex Gateway'}
             </div>
             <div style={{
               fontSize: 11, color: 'var(--muted)',
               overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             }}>
-              {info ? `v${info.version}` : '—'}
+              {me ? `${me.role} · ${info ? `v${info.version}` : '—'}` : info ? `v${info.version}` : '—'}
             </div>
           </div>
           <Icon name="more" size={15} style={{ color: 'var(--muted)', flexShrink: 0 }} />

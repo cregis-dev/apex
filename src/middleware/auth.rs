@@ -85,65 +85,41 @@ pub async fn team_auth(
 }
 
 pub async fn global_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let headers = req.headers();
-    let api_key_opt = extract_api_key(headers);
-
-    // If not found in headers, try query parameter (common for SSE/Metrics)
-    let mut api_key = api_key_opt;
-    if api_key.is_none()
-        && let Some(query) = req.uri().query()
-    {
+    // Admin key may also arrive as a query parameter (common for SSE/Metrics).
+    let mut query_key = None;
+    if let Some(query) = req.uri().query() {
         for pair in query.split('&') {
             if let Some((key, value)) = pair.split_once('=')
                 && (key == "api_key" || key == "token" || key == "auth_token")
             {
-                api_key = Some(value.to_string());
+                query_key = Some(value.to_string());
                 break;
             }
         }
     }
 
-    let auth_keys = {
-        let config = state.config.read().unwrap();
-        config.global.auth_keys.clone()
-    };
-
-    // If no auth_keys configured, skip validation
-    if auth_keys.is_empty() {
-        return next.run(req).await;
-    }
-
-    // Check if provided key is authorized
-    let authorized = api_key.map(|k| auth_keys.contains(&k)).unwrap_or(false);
-
-    if authorized {
-        next.run(req).await
-    } else {
-        Response::builder()
+    // Accepts a control-plane passkey session, an admin key, or — only while
+    // no admin key and no administrator/invite ever existed — anonymous access.
+    match crate::server::authenticate_admin_with(&state, req.headers(), query_key) {
+        Ok((_, refreshed_cookie)) => {
+            let mut resp = next.run(req).await;
+            if let Some(cookie) = refreshed_cookie
+                && !resp.headers().contains_key(axum::http::header::SET_COOKIE)
+            {
+                resp.headers_mut()
+                    .insert(axum::http::header::SET_COOKIE, cookie);
+            }
+            resp
+        }
+        Err(resp) if resp.status() == StatusCode::UNAUTHORIZED => Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"error": "Unauthorized: Global Access Required"}"#,
             ))
-            .unwrap()
+            .unwrap(),
+        Err(resp) => resp,
     }
-}
-
-fn extract_api_key(headers: &HeaderMap) -> Option<String> {
-    // Try Authorization: Bearer <token>
-    if let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(stripped) = auth_val.strip_prefix("Bearer ") {
-            return Some(stripped.to_string());
-        }
-        return Some(auth_val.to_string());
-    }
-
-    // Try x-api-key (Anthropic style)
-    if let Some(key_val) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        return Some(key_val.to_string());
-    }
-
-    None
 }
 
 fn extract_api_key_with_source(headers: &HeaderMap) -> (Option<String>, Option<String>) {

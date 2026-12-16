@@ -78,13 +78,14 @@ a { color: inherit; text-decoration: none; }
   transition: background 120ms, border-color 120ms;
   white-space: nowrap;
 }
-.btn:hover { background: var(--surface-hover); }
+.btn:hover:not(:disabled) { background: var(--surface-hover); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-primary {
   background: var(--brand); color: #fff; border-color: var(--brand);
 }
-.btn-primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
+.btn-primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
 .btn-ghost { border-color: transparent; background: transparent; }
-.btn-ghost:hover { background: var(--surface-hover); }
+.btn-ghost:hover:not(:disabled) { background: var(--surface-hover); }
 .btn-sm { height: 26px; padding: 0 10px; font-size: 12px; }
 .btn-lg { height: 38px; padding: 0 16px; font-size: 14px; }
 

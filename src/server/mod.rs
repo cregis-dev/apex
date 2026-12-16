@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod admin;
+mod admin_auth;
 mod api;
 mod auth;
 mod config_store;
@@ -18,14 +19,26 @@ mod request_utils;
 #[cfg(test)]
 mod test_fixtures;
 
+#[allow(unused_imports)] // used by the `apex admin` CLI (bin target only)
+pub(crate) use admin::invite_link;
 use admin::{
     handle_admin_channels, handle_admin_channels_api_keys, handle_admin_create_channel,
-    handle_admin_create_router, handle_admin_create_team, handle_admin_delete_channel,
-    handle_admin_delete_router, handle_admin_delete_team, handle_admin_routers,
-    handle_admin_team_reveal_api_key, handle_admin_teams, handle_admin_teams_api_keys,
-    handle_admin_update_channel, handle_admin_update_router, handle_admin_update_team,
+    handle_admin_create_invite, handle_admin_create_router, handle_admin_create_team,
+    handle_admin_delete_admin, handle_admin_delete_channel, handle_admin_delete_router,
+    handle_admin_delete_team, handle_admin_list_admins, handle_admin_list_invites,
+    handle_admin_revoke_invite, handle_admin_routers, handle_admin_team_reveal_api_key,
+    handle_admin_teams, handle_admin_teams_api_keys, handle_admin_update_channel,
+    handle_admin_update_router, handle_admin_update_team,
+};
+use admin_auth::{
+    AdminAuthState, handle_auth_add_passkey_finish, handle_auth_add_passkey_start,
+    handle_auth_bootstrap_finish, handle_auth_bootstrap_start, handle_auth_delete_passkey,
+    handle_auth_invite_finish, handle_auth_invite_peek, handle_auth_invite_start,
+    handle_auth_list_passkeys, handle_auth_login_finish, handle_auth_login_start,
+    handle_auth_logout, handle_auth_status,
 };
 use api::{metrics_api_handler, rankings_api_handler, trends_api_handler, usage_api_handler};
+pub(crate) use auth::authenticate_admin_with;
 use cp::{
     handle_admin_get_pricing, handle_admin_put_pricing, handle_cp_info, handle_cp_logs_stream,
     handle_cp_provider_templates,
@@ -79,6 +92,8 @@ pub struct AppState {
     pub usage_logger: Arc<UsageLogger>,
     pub database: Arc<Database>,
     pub web_dir: String,
+    /// In-flight passkey ceremonies for control-plane administrators.
+    pub(crate) admin_auth: Arc<AdminAuthState>,
 }
 
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
@@ -95,6 +110,11 @@ pub async fn run_server(path: PathBuf) -> anyhow::Result<()> {
     // by the auth middleware. Fail closed so an unfinished setup never goes
     // live on 0.0.0.0:12356.
     crate::config::check_no_placeholder_credentials(&config)?;
+    config
+        .global
+        .admin_auth
+        .validate(&config.global.listen)
+        .map_err(|e| anyhow::anyhow!("Invalid admin_auth config: {e}"))?;
 
     let state = build_state(config.clone())?;
     let app = build_app(state.clone());
@@ -190,9 +210,11 @@ pub async fn run_server(path: PathBuf) -> anyhow::Result<()> {
     }
 
     let addr: SocketAddr = config.global.listen.parse()?;
-    tracing::info!("Listening on {}", addr);
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    state.config.write().unwrap().global.listen = bound_addr.to_string();
+    tracing::info!("Listening on {}", bound_addr);
+
     axum::serve(listener, app).await?;
 
     Ok(())
@@ -263,17 +285,10 @@ async fn watch_config(path: PathBuf, state: Arc<AppState>) -> notify::Result<()>
                 // Update config
                 {
                     let mut config_guard = state.config.write().unwrap();
-                    // Preserve hot_reload config path if needed, or just overwrite
-                    // The new config from file might not have the path set in hot_reload struct if it's not in JSON
-                    // But we are reading from the same path.
-                    // Ideally we merge or just replace.
-                    // Let's replace but ensure critical internal fields are preserved if any.
-                    // Actually Config is pure data.
-
-                    // Note: If we use Arc for teams/routers/channels, deserialization creates new Arcs.
-                    // This is exactly what we want.
+                    let bound_listen = config_guard.global.listen.clone();
                     *config_guard = new_config;
-                    // Restore the path just in case
+                    // Keep the live bound listen address (changing listen requires a restart).
+                    config_guard.global.listen = bound_listen;
                     config_guard.hot_reload.config_path = path.to_string_lossy().to_string();
                 }
 
@@ -331,6 +346,7 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, anyhow::Error> {
         usage_logger,
         database,
         web_dir,
+        admin_auth: Default::default(),
     }))
 }
 
@@ -433,7 +449,59 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Live log stream for the control plane's Logs view. Handler enforces
         // the global auth key itself (like `/api/cp/info`) so it stays
         // available even when the metrics route group is disabled.
-        .route("/api/cp/logs/stream", get(handle_cp_logs_stream));
+        .route("/api/cp/logs/stream", get(handle_cp_logs_stream))
+        // Control-plane administrator management (passkey sessions only).
+        .route("/admin/admins", get(handle_admin_list_admins))
+        // Static path before the `:id` param route.
+        .route(
+            "/admin/admins/invites",
+            get(handle_admin_list_invites).post(handle_admin_create_invite),
+        )
+        .route(
+            "/admin/admins/invites/:id",
+            delete(handle_admin_revoke_invite),
+        )
+        .route("/admin/admins/:id", delete(handle_admin_delete_admin))
+        // Passkey login, bootstrap and invite redemption. These are reachable
+        // before signing in; each handler enforces its own preconditions.
+        .route("/api/cp/auth/status", get(handle_auth_status))
+        .route(
+            "/api/cp/auth/bootstrap/start",
+            post(handle_auth_bootstrap_start),
+        )
+        .route(
+            "/api/cp/auth/bootstrap/finish",
+            post(handle_auth_bootstrap_finish),
+        )
+        .route("/api/cp/auth/invite/:token", get(handle_auth_invite_peek))
+        .route(
+            "/api/cp/auth/invite/:token/start",
+            post(handle_auth_invite_start),
+        )
+        .route(
+            "/api/cp/auth/invite/:token/finish",
+            post(handle_auth_invite_finish),
+        )
+        .route("/api/cp/auth/login/start", post(handle_auth_login_start))
+        .route("/api/cp/auth/login/finish", post(handle_auth_login_finish))
+        .route("/api/cp/auth/logout", post(handle_auth_logout))
+        .route("/api/cp/auth/passkeys", get(handle_auth_list_passkeys))
+        .route(
+            "/api/cp/auth/passkeys/start",
+            post(handle_auth_add_passkey_start),
+        )
+        .route(
+            "/api/cp/auth/passkeys/finish",
+            post(handle_auth_add_passkey_finish),
+        )
+        .route(
+            "/api/cp/auth/passkeys/:id",
+            delete(handle_auth_delete_passkey),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth::csrf_guard,
+        ));
 
     // Metrics (Protected by Global API Key)
     let metrics_routes = if metrics_enabled {

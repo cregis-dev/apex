@@ -1,115 +1,82 @@
 import { useState } from 'react'
-import { setToken } from '../lib/auth.ts'
-import Icon from '../components/Icon.tsx'
+import AuthCard, { FieldLabel, FormError, Notice, SubmitButton } from '../components/AuthCard.tsx'
+import { authApi, errorMessage } from '../lib/api.ts'
+import { lastEmail, rememberEmail } from '../lib/auth.ts'
+import type { AuthStatus } from '../lib/types.ts'
+import { describeWebauthnError, webauthnUnavailableReason } from '../lib/webauthn.ts'
 
-interface LoginPageProps {
-  onLogin: () => void
+/** Shown when the current page origin is not one passkeys are bound to. */
+export function OriginWarning({ status }: { status: AuthStatus }) {
+  const origin = window.location.origin
+  if (status.rp.origins.includes(origin)) return null
+  return (
+    <Notice>
+      This page is served from <code>{origin}</code>, but passkeys are configured for{' '}
+      <code>{status.rp.origins.join(', ')}</code>. Open the control plane from that address, or set{' '}
+      <code>global.admin_auth.rp_id</code> and <code>rp_origins</code> in <code>config.json</code>.
+    </Notice>
+  )
 }
 
-export default function LoginPage({ onLogin }: LoginPageProps) {
-  const [key, setKey] = useState('')
-  const [persist, setPersist] = useState(false)
+export function ceremonyError(err: unknown): string {
+  return err instanceof DOMException ? describeWebauthnError(err) : errorMessage(err)
+}
+
+interface LoginPageProps {
+  status: AuthStatus
+  onLogin: () => void | Promise<void>
+}
+
+export default function LoginPage({ status, onLogin }: LoginPageProps) {
+  const [email, setEmail] = useState(lastEmail)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const unavailable = webauthnUnavailableReason()
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!key.trim()) return
+    if (!email.trim()) return
     setLoading(true)
     setError('')
     try {
-      const res = await fetch('/api/dashboard/analytics?range=1h', {
-        headers: { Authorization: `Bearer ${key.trim()}` },
-      })
-      if (res.status === 401 || res.status === 403) {
-        setError('Invalid API key.')
-      } else if (res.ok || res.status === 500) {
-        // 500 means auth passed but DB might be empty — still a valid key
-        setToken(key.trim(), persist)
-        onLogin()
-      } else {
-        setError(`Unexpected response: ${res.status}`)
-      }
-    } catch {
-      setError('Could not reach the gateway.')
+      await authApi.login(email.trim())
+      rememberEmail(email.trim())
+      await onLogin()
+    } catch (err) {
+      setError(ceremonyError(err))
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div style={{
-      minHeight: '100vh', display: 'flex',
-      alignItems: 'center', justifyContent: 'center',
-      background: 'var(--bg)',
-    }}>
-      <div style={{ width: 360 }}>
-        {/* Brand */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 32, justifyContent: 'center' }}>
-          <div style={{
-            width: 36, height: 36, borderRadius: 10,
-            background: 'var(--brand)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-          }}>
-            <Icon name="logo" size={18} style={{ color: '#fff' }} />
-          </div>
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: '-0.01em' }}>Apex</div>
-            <div style={{ fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--muted)', fontWeight: 500 }}>Control Plane</div>
-          </div>
+    <AuthCard
+      title="Sign in"
+      subtitle="Use the passkey bound to your administrator email."
+      footer={<>Lost your passkey? Ask the owner to remove and re-invite you, or run <code>apex admin remove</code> / <code>apex admin invite</code> on the gateway host.</>}
+    >
+      <OriginWarning status={status} />
+      {unavailable && <Notice>{unavailable}</Notice>}
+      <form onSubmit={handleSubmit}>
+        <div style={{ marginBottom: 16 }}>
+          <FieldLabel htmlFor="login-email">Email</FieldLabel>
+          <input
+            id="login-email"
+            className="input"
+            type="email"
+            autoComplete="username webauthn"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="you@example.com"
+            autoFocus
+            style={{ width: '100%' }}
+          />
         </div>
-
-        <div className="card" style={{ padding: 24 }}>
-          <h2 style={{ margin: '0 0 4px', fontSize: 16, fontWeight: 600 }}>Sign in</h2>
-          <p style={{ margin: '0 0 20px', fontSize: 13, color: 'var(--muted)' }}>
-            Enter your gateway API key to continue.
-          </p>
-          <form onSubmit={handleSubmit}>
-            <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 500, color: 'var(--ink-2)', marginBottom: 6 }}>
-                API Key
-              </label>
-              <input
-                className="input"
-                type="password"
-                value={key}
-                onChange={(e) => setKey(e.target.value)}
-                placeholder="sk-apex-…"
-                autoFocus
-                style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
-              />
-            </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 16, cursor: 'pointer' }}>
-              <input type="checkbox" checked={persist} onChange={(e) => setPersist(e.target.checked)} />
-              <span style={{ color: 'var(--ink-2)' }}>Remember on this device</span>
-            </label>
-
-            {error && (
-              <div style={{
-                padding: '8px 12px', borderRadius: 'var(--r-sm)',
-                background: 'var(--err-soft)', color: 'var(--err)',
-                fontSize: 13, marginBottom: 14,
-              }}>
-                {error}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={loading || !key.trim()}
-              style={{ width: '100%', justifyContent: 'center', height: 36 }}
-            >
-              {loading ? <span className="spinner" /> : 'Continue'}
-            </button>
-          </form>
-        </div>
-
-        <p style={{ textAlign: 'center', marginTop: 16, fontSize: 12, color: 'var(--muted)' }}>
-          Leave blank if no auth keys are configured.
-        </p>
-      </div>
-    </div>
+        <FormError message={error} />
+        <SubmitButton loading={loading} disabled={!email.trim() || !!unavailable}>
+          Sign in with passkey
+        </SubmitButton>
+      </form>
+    </AuthCard>
   )
 }

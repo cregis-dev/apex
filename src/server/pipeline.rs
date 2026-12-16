@@ -19,7 +19,7 @@ use crate::middleware::compliance::OriginalModelName;
 use crate::providers::{RouteKind, prepare_request};
 use crate::usage::Attribution;
 
-use super::auth::enforce_global_auth;
+use super::auth::enforce_global_key;
 use super::errors::{format_error_chain, protocol_error_response};
 use super::gemini_route::gemini_native_resource_router_is_deterministic;
 use super::request_utils::*;
@@ -152,7 +152,7 @@ fn resolve_router_name(
         }
     } else {
         // Global Auth Flow (Legacy/Admin)
-        if let Err(resp) = enforce_global_auth(config, headers) {
+        if let Err(resp) = enforce_global_key(config, headers) {
             return Err(if matches!(route, RouteKind::GeminiNative) {
                 protocol_error_response(route, StatusCode::UNAUTHORIZED, "unauthorized")
             } else {
@@ -917,7 +917,7 @@ pub(super) async fn process_gemini_native_direct_pass(
             })
             .cloned()
     } else {
-        if let Err(_resp) = enforce_global_auth(&config, &headers) {
+        if let Err(_resp) = enforce_global_key(&config, &headers) {
             return protocol_error_response(route, StatusCode::UNAUTHORIZED, "unauthorized");
         }
         config

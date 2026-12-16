@@ -89,6 +89,17 @@ export default function SettingsPage() {
               <Row label="Global auth keys">
                 {data ? <Mono>{data.auth_key_count} key{data.auth_key_count !== 1 ? 's' : ''} configured</Mono> : placeholder}
               </Row>
+              <Row label="Administrators">
+                {data ? <a href="#/admins"><Mono>{data.admin_count ?? 0} with passkeys</Mono></a> : placeholder}
+              </Row>
+              <Row label="Passkey RP ID">
+                {data?.admin_auth
+                  ? <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <Mono>{data.admin_auth.rp_id}</Mono>
+                      {!data.admin_auth.configured && <StatusPill status="warn" label="default (localhost only)" />}
+                    </span>
+                  : placeholder}
+              </Row>
               <Row label="CORS origins">
                 {data
                   ? data.cors_origins.length > 0

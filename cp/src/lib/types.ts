@@ -503,6 +503,14 @@ export interface CpInfo {
   listen: string
   auth_required: boolean
   auth_key_count: number
+  admin_count?: number
+  admin_auth?: {
+    rp_id: string
+    rp_origins: string[]
+    configured: boolean
+    session_ttl_hours: number
+    invite_ttl_hours: number
+  }
   cors_origins: string[]
   timeouts: { connect_ms: number; request_ms: number; response_ms: number }
   retries: { max_attempts: number; backoff_ms: number }
@@ -534,4 +542,63 @@ export interface RecordsParams extends AnalyticsParams {
   since_timestamp?: string
   since_id?: number
   status?: string
+}
+
+// --- control-plane administrators (passkeys) ---
+
+export type AdminRole = 'owner' | 'admin'
+
+export interface AdminMe {
+  id: string
+  email: string
+  role: AdminRole
+  passkey_count: number
+}
+
+export interface AuthStatus {
+  initialized: boolean
+  key_configured: boolean
+  open_mode: boolean
+  rp: { id: string; origins: string[]; configured: boolean }
+  me: AdminMe | null
+}
+
+export interface AdminUserRow {
+  id: string
+  email: string
+  role: AdminRole
+  created_at: number
+  created_by: string
+  last_login_at: number | null
+  passkey_count: number
+}
+
+export interface AdminInviteRow {
+  id: string
+  email: string
+  role: AdminRole
+  created_by: string
+  created_at: number
+  expires_at: number
+}
+
+export interface CreatedInvite {
+  id: string
+  email: string
+  role: AdminRole
+  expires_at: number
+  link: string
+}
+
+export interface PasskeyRow {
+  id: string
+  label: string | null
+  created_at: number
+  last_used_at: number | null
+}
+
+export interface CeremonyStart {
+  ceremony_id: string
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  options: { publicKey: any }
 }

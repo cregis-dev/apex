@@ -109,17 +109,10 @@ let api_routes = Router::new()
 
 ### 3. 认证集成
 
-**前端存储 API Key**:
-```typescript
-// localStorage 持久化
-const saveApiKey = (key: string) => {
-  localStorage.setItem('apex-api-key', key);
-};
-
-const getApiKey = (): string => {
-  return localStorage.getItem('apex-api-key') || '';
-};
-```
+**控制面会话认证**:
+- 控制面（`cp/`）使用 **邮箱 + WebAuthn Passkey** 登录（`/api/cp/auth/*`），登录成功后后端下发 `apex_cp_session` Cookie（`HttpOnly; SameSite=Strict`），前端不在 `localStorage` / `sessionStorage` 中持久化任何密钥。
+- 同源 `fetch` 自动携带会话 Cookie；写请求由后端校验 `Origin`（需属于 `global.admin_auth.rp_origins`）。
+- CLI 与自动化脚本仍可通过 `Authorization: Bearer <admin-key>` 或 `x-api-key`（对应 `global.auth_keys`）调用 `/admin/*`（不含 `/admin/admins/*`）与 `/api/*`。
 
 **后端验证 API Key** (`src/middleware/auth.rs`):
 ```rust
@@ -429,7 +422,7 @@ A: 先确认发布二进制是否使用 `embedded-web` 构建；文件系统模�
 
 **Q: API 请求返回 401？**
 
-A: 确保前端 localStorage 中存储了有效的 API Key。
+A: 控制面请检查管理员 Passkey 会话是否已过期并重新登录；CLI 或脚本请检查请求头中的 `Authorization: Bearer <key>` 是否匹配 `global.auth_keys`。
 
 **Q: CORS 错误？**
 

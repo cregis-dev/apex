@@ -181,9 +181,10 @@ sudo /opt/apex/apex upgrade --restart --install-dir /opt/apex
   "version": "1.0",
   "global": {
     "listen": "0.0.0.0:12356",
-    "auth": {
-      "mode": "api_key",
-      "keys": ["sk-prod-global-key"]
+    "auth_keys": ["sk-prod-global-key"],
+    "admin_auth": {
+      "rp_id": "gw.example.com",
+      "rp_origins": ["https://gw.example.com"]
     },
     "timeouts": {
       "connect_ms": 2000,
@@ -260,6 +261,68 @@ sudo /opt/apex/apex upgrade --restart --install-dir /opt/apex
 - 发布二进制应使用 `embedded-web` feature 构建
 - 发布产物不再需要额外携带 `web/` 静态目录
 - 未启用 `embedded-web` 时，后端默认从 `target/web` 读取静态资源；`web_dir` 已退役
+
+---
+
+## 控制面管理员（Passkey）
+
+控制面用 **邮箱 + Passkey** 登录，系统只有唯一一个初始 **Owner**，后续由 Owner 邀请添加的人员均为 **Admin**（Admin 无添加或移除管理员权限）。
+`global.auth_keys` 里的 admin key 继续供 API / CLI / 脚本使用，但不能管理管理员。
+
+### 1. 配置域名（生产环境必做）
+
+Passkey 只能在 HTTPS 或 `http://localhost` 下使用，并且与域名绑定。把网关放在 HTTPS 反代后，
+并在 `config.json` 中声明浏览器实际访问的地址：
+
+```json
+"global": {
+  "admin_auth": {
+    "rp_id": "gw.example.com",
+    "rp_origins": ["https://gw.example.com"]
+  }
+}
+```
+
+> ⚠️ `rp_id` 确定后不要再改：修改会使所有已注册的 Passkey 失效（只能用 CLI 重新邀请）。
+
+Nginx 反代示例（请保留 `Host`，并传递 `X-Forwarded-Proto` 以便会话 Cookie 带上 `Secure`）：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:12356;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;   # Live Tail / 日志 SSE
+}
+```
+
+### 2. 初始化第一个 Owner
+
+- **配置了 admin key**：打开 `https://gw.example.com/cp/`，输入 admin key，再填邮箱并创建 Passkey。
+- **没有 admin key**：在网关主机上运行 CLI 生成一次性链接，在浏览器中打开完成绑定：
+
+```bash
+apex --config /opt/apex/config.json admin invite --email you@example.com
+```
+
+在第一个管理员出现之前，如果既没有 admin key 也没有管理员，管理接口对所有人开放（控制面显示红色警告）。
+
+### 3. 邀请其他管理员
+
+Owner 在控制面 **Platform → Administrators** 点击 *Invite admin*，输入邮箱，
+把生成的链接发给对方（网关不发邮件，角色固定为 `admin`）。链接一次性、默认 24 小时过期，可在同一页面撤销。
+
+### 4. 丢失 Passkey / 恢复
+
+每位管理员都可以在左下角账号菜单 **Profile** 里维护自己的 Passkey（每人最多 3 个，至少保留 1 个）。如果 Owner 无法登录：
+
+```bash
+apex admin list
+apex admin remove --email lost-owner@example.com      # 移除丢失凭据的旧 Owner
+apex admin invite --email new-owner@example.com       # 系统无 Owner 时自动生成新的 Owner 邀请链接
+```
+
+CLI 直接读写 `data_dir` 下的 `apex.db`，网关运行中也可以执行；可用 `--base-url` 指定链接前缀。
 
 ---
 

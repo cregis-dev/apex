@@ -1,4 +1,3 @@
-import { authHeaders } from './auth.ts'
 import type {
   AnalyticsResponse, AnalyticsParams,
   RecordsResponse, RecordsParams,
@@ -8,7 +7,10 @@ import type {
   CreateChannelRequest, UpdateChannelRequest,
   CreateRouterRequest, UpdateRouterRequest,
   CpInfo, PricingConfig, LogEntry,
+  AuthStatus, AdminMe, AdminUserRow, AdminInviteRow, CreatedInvite, PasskeyRow,
+  CeremonyStart, AdminRole,
 } from './types.ts'
+import { createPasskey, getPasskey } from './webauthn.ts'
 
 class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -17,11 +19,36 @@ class ApiError extends Error {
   }
 }
 
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** Extract a human-readable message from a gateway error body. */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    try {
+      const body = JSON.parse(err.message)
+      const msg = body?.error?.message ?? body?.error
+      return typeof msg === 'string' && msg.length > 0
+        ? msg
+        : err.message || `HTTP ${err.status}`
+    } catch {
+      return err.message || `HTTP ${err.status}`
+    }
+  }
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** Fired when a signed-in session stops being accepted (expired / removed). */
+export const UNAUTHORIZED_EVENT = 'apex:unauthorized'
+
+async function req<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
   const res = await fetch(path, {
     method,
+    credentials: 'same-origin',
     headers: {
-      ...authHeaders(),
+      ...extraHeaders,
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -29,6 +56,10 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
+    const isSessionEndpoint = !path.startsWith('/api/cp/auth/') || path.startsWith('/api/cp/auth/passkeys')
+    if (res.status === 401 && isSessionEndpoint) {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+    }
     throw new ApiError(res.status, text)
   }
 
@@ -108,14 +139,108 @@ export const api = {
 
   savePricing: (body: PricingConfig) =>
     req<PricingConfig>('PUT', '/admin/pricing', body),
+
+  // --- administrators ---
+
+  admins: () =>
+    req<AdminListResponse<AdminUserRow> & { me: string }>('GET', '/admin/admins'),
+
+  adminInvites: () =>
+    req<AdminListResponse<AdminInviteRow>>('GET', '/admin/admins/invites'),
+
+  createAdminInvite: (email: string) =>
+    req<CreatedInvite>('POST', '/admin/admins/invites', { email }),
+
+  revokeAdminInvite: (id: string) =>
+    req<{ ok: boolean }>('DELETE', `/admin/admins/invites/${encodeURIComponent(id)}`),
+
+  deleteAdmin: (id: string) =>
+    req<{ ok: boolean }>('DELETE', `/admin/admins/${encodeURIComponent(id)}`),
+
+  myPasskeys: () =>
+    req<AdminListResponse<PasskeyRow>>('GET', '/api/cp/auth/passkeys'),
+
+  deletePasskey: (id: string) =>
+    req<{ ok: boolean }>('DELETE', `/api/cp/auth/passkeys/${encodeURIComponent(id)}`),
+}
+
+type SignedIn = { me: AdminMe }
+
+/** Run start → browser authenticator → finish for a registration ceremony. */
+async function registerCeremony<T>(
+  startPath: string,
+  finishPath: string,
+  startBody?: unknown,
+  label?: string,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
+  const start = await req<CeremonyStart>('POST', startPath, startBody, extraHeaders)
+  const credential = await createPasskey(start.options)
+  return req<T>('POST', finishPath, { ceremony_id: start.ceremony_id, credential, label }, extraHeaders)
+}
+
+export const authApi = {
+  status: () => req<AuthStatus>('GET', '/api/cp/auth/status'),
+
+  /** Check an admin key during first-time setup (without sending cookies). */
+  verifyKey: async (key: string): Promise<'ok' | 'invalid' | 'error'> => {
+    if (!/^[\x20-\x7E]+$/.test(key)) return 'invalid'
+    try {
+      const res = await fetch('/api/cp/info', {
+        credentials: 'omit',
+        headers: { Authorization: `Bearer ${key}` },
+      })
+      if (res.ok) return 'ok'
+      if (res.status === 401 || res.status === 403) return 'invalid'
+      return 'error'
+    } catch {
+      return 'error'
+    }
+  },
+
+  bootstrap: (email: string, adminKey: string) =>
+    registerCeremony<SignedIn>(
+      '/api/cp/auth/bootstrap/start',
+      '/api/cp/auth/bootstrap/finish',
+      { email },
+      defaultLabel(),
+      { Authorization: `Bearer ${adminKey}` },
+    ),
+
+  peekInvite: (token: string) =>
+    req<{ email: string; role: AdminRole; expires_at: number }>('GET', `/api/cp/auth/invite/${encodeURIComponent(token)}`),
+
+  acceptInvite: (token: string) => {
+    const t = encodeURIComponent(token)
+    return registerCeremony<SignedIn>(`/api/cp/auth/invite/${t}/start`, `/api/cp/auth/invite/${t}/finish`, undefined, defaultLabel())
+  },
+
+  login: async (email: string): Promise<SignedIn> => {
+    const start = await req<CeremonyStart>('POST', '/api/cp/auth/login/start', { email })
+    const credential = await getPasskey(start.options)
+    return req<SignedIn>('POST', '/api/cp/auth/login/finish', { ceremony_id: start.ceremony_id, credential })
+  },
+
+  logout: () => req<{ ok: boolean }>('POST', '/api/cp/auth/logout'),
+
+  addPasskey: (label?: string) =>
+    registerCeremony<{ id: string }>('/api/cp/auth/passkeys/start', '/api/cp/auth/passkeys/finish', undefined, label || defaultLabel()),
+}
+
+/** A friendly default name for a new passkey, e.g. "Chrome on macOS". */
+function defaultLabel(): string {
+  const ua = navigator.userAgent
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Browser'
+  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : ''
+  return os ? `${browser} on ${os}` : browser
 }
 
 /**
  * Subscribe to the gateway's live log stream.
  *
- * Consumes SSE over `fetch` rather than `EventSource`: the control plane
- * authenticates with an `Authorization` header, and `EventSource` cannot set
- * headers. Replays a backlog first, then streams live lines.
+ * Consumes SSE over `fetch` rather than `EventSource` so the stream shares the
+ * same session-cookie and 401 handling as every other API call. Replays a
+ * backlog first, then streams live lines.
  *
  * Returns an unsubscribe function that aborts the in-flight request.
  */
@@ -132,10 +257,14 @@ export function streamLogs(
   void (async () => {
     try {
       const res = await fetch(`/api/cp/logs/stream${qs(params)}`, {
-        headers: { ...authHeaders(), Accept: 'text/event-stream' },
+        credentials: 'same-origin',
+        headers: { Accept: 'text/event-stream' },
         signal: controller.signal,
       })
       if (!res.ok || !res.body) {
+        if (res.status === 401) {
+          window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+        }
         throw new ApiError(res.status, await res.text().catch(() => res.statusText))
       }
       handlers.onOpen?.()

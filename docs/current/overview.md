@@ -41,7 +41,7 @@ This project consists of 2 distinct parts:
 
 1. **静态文件服务**: 控制台构建后输出到 `target/web/cp`，由 Rust 后端统一静态资源层提供服务（`/cp`）；发布态推荐通过 `embedded-web` 嵌入到二进制
 2. **API 通信**: 控制台通过 `GET /api/dashboard/analytics`、`GET /api/dashboard/records` 等端点与后端通信
-3. **认证**: 使用相同的 API Key 体系 (admin / Team-based) 进行认证
+3. **认证**: 控制台人员通过邮箱 + Passkey（`HttpOnly` 会话 Cookie）登录；CLI/脚本通过 `global.auth_keys` 调用管理 API；模型代理接口使用 Team API Key 认证
 
 ## Technology Stack Summary
 

@@ -20,6 +20,8 @@ Apex Gateway 提供以下 API 端点：
 | `/api/dashboard/analytics` | GET | 控制台分析数据 | Required |
 | `/api/dashboard/records` | GET | 控制台明细记录 | Required |
 | `/api/cp/logs/stream` | GET | 网关日志实时流 (SSE) | Required |
+| `/api/cp/auth/*` | GET/POST/DELETE | 控制面管理员 Passkey 登录/初始化/邀请 | 见下文 |
+| `/admin/admins/*` | GET/POST/DELETE | 管理员与邀请管理 | Passkey 会话（仅 `GET /admin/admins` 对 Admin 开放，其余需 Owner） |
 | `/cp` | GET | 控制台 (Control Plane) | Public |
 
 ---
@@ -409,6 +411,58 @@ apex_upstream_latency_ms_count{route="/v1/chat/completions"} 1000
 
 ---
 
+## Control Plane Administrators API
+
+控制面管理员使用 **邮箱 + Passkey (WebAuthn)** 登录。登录成功后网关下发
+`apex_cp_session` Cookie（`HttpOnly; SameSite=Strict`，HTTPS 下加 `Secure`），之后所有
+`/admin/*`、`/api/*`、`/metrics` 请求都可以用该 Cookie 代替 admin key。携带 Cookie 的非 GET
+请求必须带有属于 `global.admin_auth.rp_origins` 的 `Origin` 头，否则 403。
+
+每个 Passkey 仪式分两步：`start` 返回 `{ ceremony_id, options }`，其中 `options` 原样交给
+`navigator.credentials.create/get`（二进制字段为 base64url）；`finish` 提交
+`{ ceremony_id, credential, label? }`，`credential` 为 `PublicKeyCredential.toJSON()` 的形状。
+`ceremony_id` 5 分钟内有效且只能用一次。
+
+### 公开端点（登录前可访问）
+
+| 端点 | 方法 | 说明 |
+|------|------|------|
+| `/api/cp/auth/status` | GET | `{ initialized, key_configured, open_mode, rp: {id, origins, configured}, me }`，控制面据此决定显示哪个页面；不会返回 401 |
+| `/api/cp/auth/bootstrap/start` | POST | `{email}`。仅当**尚无管理员**且请求头带有效 admin key 时可用；未配置 admin key 时返回 403（请改用 CLI） |
+| `/api/cp/auth/bootstrap/finish` | POST | 创建第一个 Owner 并登录；已有管理员时 409 |
+| `/api/cp/auth/invite/:token` | GET | 校验邀请链接：`{email, role, expires_at}`；失效/已用/撤销时 410 |
+| `/api/cp/auth/invite/:token/start` · `/finish` | POST | 为被邀请邮箱绑定 Passkey，成功即登录；链接同时失效 |
+| `/api/cp/auth/login/start` | POST | `{email}`；无此管理员或无 Passkey 时 401 |
+| `/api/cp/auth/login/finish` | POST | 校验签名并下发会话 Cookie |
+| `/api/cp/auth/logout` | POST | 删除会话并清除 Cookie |
+
+成功登录的响应体为 `{ "me": { "id", "email", "role", "passkey_count" } }`。
+
+### 自助 Passkey（需登录）
+
+| 端点 | 方法 | 说明 |
+|------|------|------|
+| `/api/cp/auth/passkeys` | GET | 当前管理员的 Passkey 列表 |
+| `/api/cp/auth/passkeys/start` · `/finish` | POST | 给自己追加一个 Passkey（每人最多 3 个，超限返回 409） |
+| `/api/cp/auth/passkeys/:id` | DELETE | 删除自己的一个 Passkey（至少保留一个，否则 409） |
+
+### 管理员管理
+
+这些端点**不接受 admin key**（403），只接受 Passkey 会话；除列表外均要求 Owner。
+
+| 端点 | 方法 | 权限 | 说明 |
+|------|------|------|------|
+| `/admin/admins` | GET | 任意管理员 | `{ object, data: AdminUser[], me }` |
+| `/admin/admins/invites` | GET | Owner | 未使用且未过期的邀请 |
+| `/admin/admins/invites` | POST | Owner | `{email}` → 201 `{id, email, role: "admin", expires_at, link}`；后续邀请固定为 `admin`（若传 `"role": "owner"` 返回 400），邮箱已是管理员时 409 |
+| `/admin/admins/invites/:id` | DELETE | Owner | 撤销邀请 |
+| `/admin/admins/:id` | DELETE | Owner | 删除 `admin` 及其 Passkey 和会话；不能删除自己（400）或 Owner（409） |
+
+邀请链接形如 `<origin>/cp/#/invite/<token>`，`origin` 取发起请求的浏览器 Origin（须属于
+`rp_origins`），否则取 `rp_origins[0]`。令牌只以 blake3 哈希入库。
+
+---
+
 ## Static Files
 
 ### GET /cp, /cp/*
@@ -424,7 +478,7 @@ GET /cp/assets/...
 
 **Response:**
 - HTML/JS/CSS 静态文件
-- 静态资源公开可访问；登录后由控制台携带 API Key 调用受保护的 `/api/*` 接口
+- 静态资源公开可访问；管理员用 Passkey 登录后，控制台依靠会话 Cookie 调用受保护的接口
 
 ---
 
@@ -457,6 +511,16 @@ x-api-key: sk-ap-xxx
 ```
 
 *注意：推荐使用标准的 Authorization 头或 x-api-key 头进行认证*
+
+### 管理面的三类调用方
+
+`/admin/*`、`/api/*`、`/metrics` 按以下顺序识别调用方：
+
+1. **Admin key**：当请求显式携带 `Authorization` / `x-api-key` 头或 `?api_key=` 参数时，按 `global.auth_keys` 校验（CLI、脚本、监控），不回退到会话 Cookie。
+2. **管理员会话**：未携带 API Key 头时，校验 `apex_cp_session` Cookie（控制面浏览器）。
+3. **开放模式**：仅当未配置 admin key **且**从未创建过任何管理员或邀请时放行匿名请求（兼容旧部署）。
+
+模型代理接口（`/v1/*`、`/gemini/*` 及其无前缀兼容路由）绝不接受管理员 Cookie，只按 Team API Key（或未配 Team 时的全局 key）校验。
 
 ---
 
