@@ -135,6 +135,7 @@ pub fn build_config(env: &E2eEnv, config_path: &Path) -> Config {
             },
             gemini_replay: crate::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
+            admin_auth: Default::default(),
         },
         logging: Logging {
             level: "info".to_string(),

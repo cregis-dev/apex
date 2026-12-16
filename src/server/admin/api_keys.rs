@@ -29,7 +29,7 @@ pub(crate) async fn handle_admin_teams_api_keys(
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
@@ -60,7 +60,7 @@ pub(crate) async fn handle_admin_team_reveal_api_key(
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
@@ -82,7 +82,7 @@ pub(crate) async fn handle_admin_channels_api_keys(
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 

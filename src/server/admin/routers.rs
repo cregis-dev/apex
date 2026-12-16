@@ -22,7 +22,7 @@ pub(crate) async fn handle_admin_routers(
     let headers = &parts.headers;
 
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, headers) {
+    if let Err(resp) = enforce_global_auth(&state, headers) {
         return resp;
     }
 
@@ -165,8 +165,7 @@ pub(crate) async fn handle_admin_create_router(
     req: Request<Body>,
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
-    let config_snapshot = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config_snapshot, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
@@ -243,8 +242,7 @@ pub(crate) async fn handle_admin_update_router(
     req: Request<Body>,
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
-    let config_snapshot = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config_snapshot, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
@@ -330,8 +328,7 @@ pub(crate) async fn handle_admin_delete_router(
     req: Request<Body>,
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
-    let config_snapshot = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config_snapshot, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 

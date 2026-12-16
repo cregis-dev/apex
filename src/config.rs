@@ -299,6 +299,160 @@ pub struct Global {
     pub gemini_replay: GeminiReplay,
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// Passkey (WebAuthn) settings for control-plane administrators.
+    #[serde(default)]
+    pub admin_auth: AdminAuth,
+}
+
+/// WebAuthn relying-party settings for control-plane administrator login.
+///
+/// Administrators themselves live in SQLite (`admin_users` and friends), not
+/// here — this block only describes *where* the control plane is served so
+/// passkeys can be bound to that origin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAuth {
+    /// WebAuthn RP ID: the browser-visible host, or a registrable suffix of it.
+    /// Credentials are bound to this value, so changing it later invalidates
+    /// every registered passkey. Defaults to `localhost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
+    #[serde(default = "default_rp_name")]
+    pub rp_name: String,
+    /// Exact origins (scheme + host + port) the control plane is served from.
+    /// Defaults to `http://localhost:<listen port>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rp_origins: Vec<String>,
+    #[serde(default = "default_session_ttl_hours")]
+    pub session_ttl_hours: u64,
+    #[serde(default = "default_invite_ttl_hours")]
+    pub invite_ttl_hours: u64,
+}
+
+fn default_rp_name() -> String {
+    "Apex Gateway".to_string()
+}
+
+fn default_session_ttl_hours() -> u64 {
+    12
+}
+
+fn default_invite_ttl_hours() -> u64 {
+    24
+}
+
+impl Default for AdminAuth {
+    fn default() -> Self {
+        Self {
+            rp_id: None,
+            rp_name: default_rp_name(),
+            rp_origins: Vec::new(),
+            session_ttl_hours: default_session_ttl_hours(),
+            invite_ttl_hours: default_invite_ttl_hours(),
+        }
+    }
+}
+
+const MAX_ADMIN_AUTH_TTL_HOURS: u64 = 87_600; // 10 years
+
+impl AdminAuth {
+    /// Whether the operator configured an explicit RP ID. Without one, passkeys
+    /// only work when the control plane is opened via `localhost`.
+    pub fn is_configured(&self) -> bool {
+        self.rp_id.is_some()
+    }
+
+    pub fn effective_rp_id(&self) -> String {
+        self.rp_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "localhost".to_string())
+    }
+
+    /// Allowed canonical origins; falls back to `http://localhost[:<port>]`
+    /// derived from the gateway's listen address.
+    pub fn effective_origins(&self, listen: &str) -> Vec<String> {
+        if !self.rp_origins.is_empty() {
+            return self
+                .rp_origins
+                .iter()
+                .map(|o| {
+                    url::Url::parse(o.trim())
+                        .map(|u| u.origin().ascii_serialization())
+                        .unwrap_or_else(|_| o.trim().trim_end_matches('/').to_string())
+                })
+                .collect();
+        }
+        let port = listen
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty() && *p != "0")
+            .unwrap_or("12356");
+        if port == "80" {
+            vec!["http://localhost".to_string()]
+        } else {
+            vec![format!("http://localhost:{port}")]
+        }
+    }
+
+    pub fn validate(&self, listen: &str) -> Result<(), String> {
+        if self.session_ttl_hours == 0 || self.session_ttl_hours > MAX_ADMIN_AUTH_TTL_HOURS {
+            return Err(format!(
+                "admin_auth.session_ttl_hours must be between 1 and {MAX_ADMIN_AUTH_TTL_HOURS}"
+            ));
+        }
+        if self.invite_ttl_hours == 0 || self.invite_ttl_hours > MAX_ADMIN_AUTH_TTL_HOURS {
+            return Err(format!(
+                "admin_auth.invite_ttl_hours must be between 1 and {MAX_ADMIN_AUTH_TTL_HOURS}"
+            ));
+        }
+        let rp_id = self.effective_rp_id();
+        if rp_id.is_empty()
+            || rp_id.contains('/')
+            || rp_id.contains(':')
+            || rp_id.chars().any(char::is_whitespace)
+            || rp_id.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Err(format!(
+                "admin_auth.rp_id must be a bare domain name (not an IP address), got {rp_id:?}"
+            ));
+        }
+        let raw_origins: Vec<String> = if self.rp_origins.is_empty() {
+            self.effective_origins(listen)
+        } else {
+            self.rp_origins.clone()
+        };
+        for origin in raw_origins {
+            let trimmed = origin.trim().trim_end_matches('/');
+            let url = url::Url::parse(trimmed)
+                .map_err(|e| format!("admin_auth.rp_origins: invalid URL {origin:?}: {e}"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(format!(
+                    "admin_auth.rp_origins: {origin:?} must use http or https"
+                ));
+            }
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(format!(
+                    "admin_auth.rp_origins: {origin:?} must be a bare origin (scheme + host + optional port) without path, query, or fragment"
+                ));
+            }
+            let Some(host) = url.domain() else {
+                return Err(format!(
+                    "admin_auth.rp_origins: {origin:?} must use a domain name (WebAuthn does not allow IP addresses)"
+                ));
+            };
+            if host != rp_id && !host.ends_with(&format!(".{rp_id}")) {
+                return Err(format!(
+                    "admin_auth.rp_origins: host of {origin:?} is not {rp_id:?} or a subdomain of it"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -717,6 +871,12 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
             .validate()
             .map_err(|e| anyhow::anyhow!("Invalid profiling config: {}", e))?;
     }
+
+    config
+        .global
+        .admin_auth
+        .validate(&config.global.listen)
+        .map_err(|e| anyhow::anyhow!("Invalid admin_auth config: {}", e))?;
 
     // Migrate legacy configuration to rules
     for router in std::sync::Arc::make_mut(&mut config.routers) {

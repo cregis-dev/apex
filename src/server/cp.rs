@@ -61,8 +61,7 @@ pub(super) async fn handle_cp_provider_templates(
     req: Request<Body>,
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
-    let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
@@ -161,7 +160,7 @@ pub(super) async fn handle_admin_get_pricing(
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
     let pricing = config
@@ -188,8 +187,7 @@ pub(super) async fn handle_admin_put_pricing(
     req: Request<Body>,
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
-    let config_snapshot = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&config_snapshot, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
     let bytes = match axum::body::to_bytes(body, 256 * 1024).await {
@@ -227,15 +225,25 @@ pub(super) async fn handle_cp_info(
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
 
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 
+    let admin_count = state.database.admin_count().unwrap_or(0);
+    let admin_initialized = state.database.admin_ever_initialized().unwrap_or(false);
     let info = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "listen": config.global.listen,
-        "auth_required": !config.global.auth_keys.is_empty(),
+        "auth_required": !config.global.auth_keys.is_empty() || admin_initialized,
         "auth_key_count": config.global.auth_keys.len(),
+        "admin_count": admin_count,
+        "admin_auth": {
+            "rp_id": config.global.admin_auth.effective_rp_id(),
+            "rp_origins": config.global.admin_auth.effective_origins(&config.global.listen),
+            "configured": config.global.admin_auth.is_configured(),
+            "session_ttl_hours": config.global.admin_auth.session_ttl_hours,
+            "invite_ttl_hours": config.global.admin_auth.invite_ttl_hours,
+        },
         "cors_origins": config.global.cors_allowed_origins,
         "timeouts": {
             "connect_ms": config.global.timeouts.connect_ms,
@@ -288,9 +296,8 @@ pub(super) async fn handle_cp_logs_stream(
     use axum::response::sse::{Event, KeepAlive, Sse};
 
     let (parts, _body) = req.into_parts();
-    let config = state.config.read().unwrap().clone();
 
-    if let Err(resp) = enforce_global_auth(&config, &parts.headers) {
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
         return resp;
     }
 

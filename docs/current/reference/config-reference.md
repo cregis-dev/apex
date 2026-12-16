@@ -84,7 +84,8 @@
 ```json
 "global": {
   "listen": "0.0.0.0:12356",
-  "auth": { ... },
+  "auth_keys": [ ... ],
+  "admin_auth": { ... },
   "timeouts": { ... },
   "retries": { ... },
   "gemini_replay": { ... }
@@ -97,19 +98,53 @@
 |------|--------|------|
 | string | "0.0.0.0:12356" | 服务器监听地址和端口 |
 
-### auth
+### auth_keys
 
 ```json
-"auth": {
-  "mode": "api_key",
-  "keys": ["sk-key1", "sk-key2"]
+"auth_keys": ["sk-admin-key1", "sk-admin-key2"]
+```
+
+| 类型 | 默认值 | 说明 |
+|------|--------|------|
+| array | `[]` | Admin key 列表，通过 `Authorization: Bearer <key>` 或 `x-api-key` 传递 |
+
+Admin key 是**机器凭据**：CLI、脚本、e2e 用它调用 `/admin/*`、`/api/*`、`/metrics`，
+也用于控制面的**首次初始化**（绑定第一个 Owner）。系统初始化后：
+
+- 控制面登录只接受邮箱 + Passkey（见下方 `admin_auth`）；
+- admin key 仍可访问配置与观测接口，但**不能**访问 `/admin/admins/*`（邀请或删除管理员）。
+
+若 `auth_keys` 为空且尚无任何管理员或邀请记录，管理接口保持历史的“开放”行为（控制面显示红色警告）；
+一旦创建过任何管理员或邀请即必须登录。此时初始化请用 CLI：`apex admin invite --email you@example.com`。
+
+### admin_auth
+
+控制面管理员的 Passkey（WebAuthn）设置。管理员本身存放在 `data_dir` 下的 SQLite
+（`admin_users` 等表），不在配置文件里。
+
+```json
+"admin_auth": {
+  "rp_id": "gw.example.com",
+  "rp_name": "Apex Gateway",
+  "rp_origins": ["https://gw.example.com"],
+  "session_ttl_hours": 12,
+  "invite_ttl_hours": 24
 }
 ```
 
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `mode` | string | 认证模式：`"none"`（无认证）或 `"api_key"`（API Key 认证） |
-| `keys` | array | API Key 列表，客户端通过 `X-API-Key` header 传递 |
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `rp_id` | string | `"localhost"` | WebAuthn RP ID：浏览器访问控制面的域名，或其可注册后缀。**Passkey 与此值绑定，事后修改会使已注册的 Passkey 全部失效** |
+| `rp_name` | string | `"Apex Gateway"` | 在浏览器 Passkey 弹窗中显示的名称 |
+| `rp_origins` | array | `["http://localhost:<listen 端口>"]` | 允许的完整 Origin（协议 + 主机 + 端口）；主机必须等于 `rp_id` 或是其子域名。也用于生成邀请链接和 CSRF 校验 |
+| `session_ttl_hours` | integer | `12` | 登录会话时长；剩余不足一半时自动续期（滑动过期） |
+| `invite_ttl_hours` | integer | `24` | 邀请链接有效期；链接一次性使用 |
+
+> ⚠️ 浏览器只在安全上下文（HTTPS 或 `http://localhost`）中提供 Passkey。通过
+> `http://<内网IP>:12356` 访问控制面时无法使用 Passkey，需要套 HTTPS 反代并配置 `rp_id` / `rp_origins`。
+
+会话以 `apex_cp_session` Cookie 下发（`HttpOnly; SameSite=Strict`，HTTPS 下加 `Secure`）。
+携带 Cookie 的非 GET 请求还必须带有属于 `rp_origins` 的 `Origin` 头。
 
 ### timeouts
 

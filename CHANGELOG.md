@@ -7,9 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The control plane gains real administrator accounts: email + passkey, with
+owner and admin roles, replacing the shared admin key as the way people sign in.
+
+### Added
+- **Passkey sign-in for the control plane.** Administrators are identified by
+  email and authenticate with a WebAuthn passkey (Touch ID, Windows Hello, a
+  phone, a security key…). Signing in sets an `HttpOnly; SameSite=Strict`
+  session cookie; the SPA no longer stores any secret in web storage, and the
+  admin key previously kept in `localStorage` is wiped on first load.
+- **First-time setup.** While no administrator exists, the control plane asks
+  for an admin key from `global.auth_keys`, then binds the first **owner** to a
+  passkey in the same browser. Deployments without an admin key bootstrap with
+  `apex admin invite --email you@example.com` instead.
+- **Invites & roles.** The initial administrator is the single **owner**. The
+  owner invites teammates as **admins** from *Platform → Administrators* via a
+  single-use link (default 24 h); admins can use the control plane normally
+  except they cannot invite or remove administrators. Pending invites can be
+  revoked.
+- **Profile & self-service passkeys.** Every administrator manages their own
+  passkeys from the account menu (*Profile* / `#/profile`): up to 3
+  passkeys per account, keeping at least 1.
+- **`apex admin invite | list | remove`** — local, offline management that
+  writes `apex.db` directly. `invite` binds the owner when none exists yet and
+  an admin otherwise; `remove` plus `invite` is the recovery path when the
+  owner has lost their passkey.
+- `global.admin_auth` config block: `rp_id`, `rp_name`, `rp_origins`,
+  `session_ttl_hours` (12), `invite_ttl_hours` (24). Defaults work on
+  `http://localhost:<port>`; any other deployment needs HTTPS plus `rp_id` /
+  `rp_origins` (see the deployment guide).
+- New SQLite tables `admin_users`, `admin_credentials`, `admin_invites`,
+  `admin_sessions`, `admin_meta`, created automatically on startup.
+
+### Changed
+- `/admin/*`, `/api/*` and `/metrics` now accept either a passkey session or an
+  admin key. The admin key keeps working for the CLI, scripts and monitoring,
+  but it **cannot** manage administrators (`/admin/admins/*` returns 403).
+- With no admin key configured, those endpoints stay open only until the first
+  administrator exists; after that, sign-in is required.
+- Model proxy routes (`/v1/*`) are unchanged: they never accept the
+  control-plane session cookie.
+- `GET /api/cp/info` reports `admin_count` and the effective `admin_auth`
+  settings; `auth_required` also counts passkey administrators.
+
+### Security
+- Session and invite tokens are 256-bit random values stored only as blake3
+  hashes. Cookie-authenticated writes must carry an `Origin` listed in
+  `rp_origins` (CSRF defence in depth on top of `SameSite=Strict`).
+- Admin-key comparison is now constant-time.
+
+### Dependencies
+- `webauthn-rs` 0.6 (pure-Rust crypto; no OpenSSL). `webauthn-authenticator-rs`
+  as a dev-dependency for end-to-end ceremony tests.
+
 ### Planned
-- MCP Prompts API implementation
-- MCP Tools execution framework
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 

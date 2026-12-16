@@ -222,6 +222,7 @@ mod tests {
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
             web_dir: "target/web".to_string(),
+            admin_auth: Default::default(),
         });
 
         let req = Request::builder()
@@ -258,6 +259,7 @@ mod tests {
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
             web_dir: "target/web".to_string(),
+            admin_auth: Default::default(),
         });
 
         let req = Request::builder()
@@ -328,6 +330,7 @@ mod tests {
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
             web_dir: "target/web".to_string(),
+            admin_auth: Default::default(),
         });
 
         // Request with model "gpt-4" -> should go to ch2 (Anthropic)
@@ -381,6 +384,7 @@ mod tests {
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
             web_dir: "target/web".to_string(),
+            admin_auth: Default::default(),
         });
 
         // 1. Valid Request (Correct Key, Allowed Model)
@@ -461,6 +465,7 @@ mod tests {
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
             web_dir: "target/web".to_string(),
+            admin_auth: Default::default(),
         });
         (state, dir)
     }

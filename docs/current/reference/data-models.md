@@ -11,6 +11,7 @@ Apex Gateway 使用 SQLite 作为嵌入式数据库，用于持久化存储：
 - Metrics 性能指标 (`metrics_requests` / `metrics_errors` / `metrics_fallbacks` / `metrics_latency`)
 - Usage 小时级预聚合 (`usage_rollup`)，用于行为画像基线
 - Gemini 工具回放缓存 (`gemini_replay_turns`)
+- 控制面管理员、Passkey、邀请与会话 (`admin_users` / `admin_credentials` / `admin_invites` / `admin_sessions`)
 
 **数据库位置:** `~/.apex/data/apex.db` (可通过 `data_dir` 配置)
 
@@ -380,6 +381,66 @@ CREATE INDEX IF NOT EXISTS idx_rollup_team_bucket ON usage_rollup(team_id, bucke
 - 写入是幂等的：`rollup_usage(lookback_hours)` 用 `INSERT OR REPLACE` 按主键整桶重算，
   重复执行或窗口重叠都不会重复累加。
 - `backfill_rollup_if_empty()` 仅在表为空时做一次全量回填，可无条件在启动时调用。
+
+---
+
+### 8. 控制面管理员（admin_users / admin_credentials / admin_invites / admin_sessions）
+
+邮箱 + Passkey 管理员体系的存储。Schema 与全部读写方法在 `src/database/admin.rs`（`ADMIN_SCHEMA`），
+由 `Database::new_db()` 在启动时执行。令牌（邀请、会话）只以 blake3 哈希存储，明文只出现在链接或 Cookie 里。
+
+```sql
+CREATE TABLE IF NOT EXISTS admin_users (
+    id            TEXT PRIMARY KEY,              -- uuid，同时是 WebAuthn user handle
+    email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    role          TEXT NOT NULL CHECK (role IN ('owner','admin')),
+    created_at    INTEGER NOT NULL,              -- unix 秒
+    created_by    TEXT NOT NULL,                 -- 邀请人 user id / 'admin_key' / 'cli'
+    last_login_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS admin_credentials (
+    id            TEXT PRIMARY KEY,              -- WebAuthn credential id（hex）
+    user_id       TEXT NOT NULL,
+    passkey_json  TEXT NOT NULL,                 -- webauthn_rs::Passkey 的 JSON（含公钥与签名计数器）
+    label         TEXT,
+    created_at    INTEGER NOT NULL,
+    last_used_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_admin_credentials_user ON admin_credentials(user_id);
+CREATE TABLE IF NOT EXISTS admin_invites (
+    id            TEXT PRIMARY KEY,
+    token_hash    TEXT NOT NULL UNIQUE,          -- blake3(token)
+    email         TEXT NOT NULL COLLATE NOCASE,
+    role          TEXT NOT NULL CHECK (role IN ('owner','admin')),
+    created_by    TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    used_at       INTEGER,
+    revoked_at    INTEGER
+);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash    TEXT PRIMARY KEY,              -- blake3(cookie 值)
+    user_id       TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL,
+    user_agent    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_user ON admin_sessions(user_id);
+CREATE TABLE IF NOT EXISTS admin_meta (
+    key   TEXT PRIMARY KEY,              -- 如 'initialized'（永久关闭开放模式）
+    value TEXT NOT NULL
+);
+```
+
+**设计说明:**
+- 放在 SQLite 而不是 `config.json`：这是运行时身份状态，而 `config.json` 会被热重载、手工编辑、纳入版本管理。
+- 安全相关的不变量都在**同一写事务**内校验：只在空库时允许 bootstrap、系统仅允许唯一一个 Owner（后续邀请固定为 `admin`）、邀请一次性、
+  每人保持 1–3 个 Passkey、同一 credential 不能重复注册。
+- 未使用外键级联；删除管理员时在事务内显式删除其 credential 与 session。
+- 会话滑动续期：剩余有效期不足 `session_ttl_hours` 的一半时，延长到完整时长。过期会话在创建新会话时顺带清理。
+- 不受 `retention` 清理策略影响。
+- CLI（`apex admin invite|list|remove`）直接读写同一库文件，可与运行中的网关并发（WAL + `busy_timeout`）。
 
 ---
 

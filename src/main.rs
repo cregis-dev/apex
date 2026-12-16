@@ -186,11 +186,179 @@ enum Commands {
     },
     Status,
     Logs,
+    /// Manage control-plane administrators (passkey accounts).
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
     },
     Upgrade(UpgradeArgs),
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// Create a one-time link that binds a passkey to EMAIL. Creates the single
+    /// owner when no owner exists yet, and an admin afterwards.
+    Invite {
+        #[arg(long)]
+        email: String,
+        /// Public base URL of the control plane, e.g. https://gw.example.com
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List administrators.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an administrator (their passkeys and sessions too).
+    Remove {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn handle_admin_command(cli: &Cli, command: &AdminCommand) -> anyhow::Result<()> {
+    use database::{Database, validate_admin_email};
+
+    let (action, json_out) = match command {
+        AdminCommand::Invite { json, .. } => ("invite", *json),
+        AdminCommand::List { json } => ("list", *json),
+        AdminCommand::Remove { json, .. } => ("remove", *json),
+    };
+    let config_path = resolve_config_path(cli.config.as_deref());
+    let config = return_or_exit_json("admin", action, json_out, load_config_or_exit(&config_path))?;
+    let db = return_or_exit_json(
+        "admin",
+        action,
+        json_out,
+        Database::new(Some(config.data_dir.clone())),
+    )?;
+    let store_err = |e: database::AdminStoreError| anyhow::anyhow!("{e}");
+
+    match command {
+        AdminCommand::Invite {
+            email,
+            base_url,
+            json,
+        } => {
+            let email = return_or_exit_json(
+                "admin",
+                "invite",
+                *json,
+                validate_admin_email(email)
+                    .ok_or_else(|| anyhow::anyhow!("invalid email address: {}", email.trim())),
+            )?;
+            let ttl = i64::try_from(config.global.admin_auth.invite_ttl_hours)
+                .unwrap_or(24)
+                .saturating_mul(3600);
+            let (invite, token) = return_or_exit_json(
+                "admin",
+                "invite",
+                *json,
+                db.create_cli_admin_invite(&email, ttl).map_err(store_err),
+            )?;
+            let link = match base_url {
+                Some(base) => format!("{}/cp/#/invite/{token}", base.trim_end_matches('/')),
+                None => server::invite_link(&config, None, &token),
+            };
+            let expires = chrono::DateTime::from_timestamp(invite.expires_at, 0)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            if *json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "email": invite.email,
+                        "role": invite.role,
+                        "expires_at": invite.expires_at,
+                        "link": link,
+                    })
+                );
+            } else {
+                println!(
+                    "Invite created for {} ({})",
+                    invite.email,
+                    invite.role.as_str()
+                );
+                println!("Open this link to bind a passkey (valid until {expires}, single use):\n");
+                println!("  {link}\n");
+                if !config.global.admin_auth.is_configured() {
+                    println!(
+                        "Note: global.admin_auth.rp_id is not set, so passkeys only work via http://localhost."
+                    );
+                }
+            }
+        }
+        AdminCommand::List { json } => {
+            let users = return_or_exit_json(
+                "admin",
+                "list",
+                *json,
+                db.list_admin_users().map_err(store_err),
+            )?;
+            if *json {
+                println!("{}", json!({ "ok": true, "data": users }));
+            } else if users.is_empty() {
+                println!("No administrators yet. Run `apex admin invite --email <you>`.");
+            } else {
+                for u in users {
+                    let last = u
+                        .last_login_at
+                        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                        .map(|t| {
+                            t.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "{:<32} {:<6} passkeys={} last_login={}",
+                        u.email,
+                        u.role.as_str(),
+                        u.passkey_count,
+                        last
+                    );
+                }
+            }
+        }
+        AdminCommand::Remove { email, json } => {
+            let user = return_or_exit_json(
+                "admin",
+                "remove",
+                *json,
+                db.find_admin_by_email(email)
+                    .map_err(store_err)
+                    .and_then(|u| {
+                        u.with_context(|| format!("no administrator with email {email}"))
+                    }),
+            )?;
+            return_or_exit_json(
+                "admin",
+                "remove",
+                *json,
+                db.delete_admin_user_force(&user.id).map_err(store_err),
+            )?;
+            if *json {
+                println!("{}", json!({ "ok": true, "email": user.email }));
+            } else {
+                println!("Removed administrator {}", user.email);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -622,6 +790,15 @@ fn main() -> anyhow::Result<()> {
 
     let env_filter = format!("apex={},tower_http={}", log_level, log_level);
 
+    let is_json_admin = matches!(
+        &cli.command,
+        Commands::Admin {
+            command: AdminCommand::Invite { json: true, .. }
+                | AdminCommand::List { json: true }
+                | AdminCommand::Remove { json: true, .. }
+        }
+    );
+
     let _guard = if is_daemon {
         // Setup daemon logging
         let file_appender = tracing_appender::rolling::daily(&log_dir, "apex.log");
@@ -643,6 +820,16 @@ fn main() -> anyhow::Result<()> {
             .init();
 
         Some(guard)
+    } else if is_json_admin {
+        // Keep stdout purely machine-parseable JSON when `--json` is passed.
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| env_filter.into()),
+            )
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .init();
+        None
     } else {
         // Setup standard logging
         tracing_subscriber::registry()
@@ -686,6 +873,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         },
         Commands::Status => handle_status_command(&cli)?,
         Commands::Logs => handle_logs_command(&cli)?,
+        Commands::Admin { command } => handle_admin_command(&cli, command)?,
         Commands::Team { command } => handle_team_command(&cli, command)?,
         Commands::Service { command } => handle_service_command(&cli, command)?,
         Commands::Upgrade(args) => {
@@ -1174,6 +1362,7 @@ fn init_config(path: &std::path::Path) -> anyhow::Result<()> {
             },
             gemini_replay: crate::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
+            admin_auth: Default::default(),
         },
         channels: std::sync::Arc::new(Vec::new()),
         routers: std::sync::Arc::new(Vec::new()),

@@ -141,6 +141,7 @@ pub(crate) fn create_test_config() -> Config {
             },
             gemini_replay: crate::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
+            admin_auth: Default::default(),
         },
         data_dir: "/tmp".to_string(),
         web_dir: "target/web".to_string(),
@@ -232,6 +233,7 @@ pub(crate) fn state_with_config(config: Config) -> (Arc<AppState>, TempDir) {
         usage_logger: Arc::new(UsageLogger::new(database.clone())),
         database,
         web_dir: "target/web".to_string(),
+        admin_auth: Default::default(),
     });
     (state, dir)
 }

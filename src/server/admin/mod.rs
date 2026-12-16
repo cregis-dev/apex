@@ -1,10 +1,19 @@
 //! The `/admin/*` surface: CRUD over the runtime config, one module per
-//! entity. All writes funnel through `super::config_store::commit_config`.
+//! entity. All config writes funnel through `super::config_store::commit_config`.
+//! `admins` is the exception: control-plane administrators live in SQLite, not
+//! in `config.json`, and those endpoints accept passkey sessions only.
 
+mod admins;
 mod api_keys;
 mod channels;
 mod routers;
 mod teams;
+
+pub(crate) use admins::invite_link;
+pub(super) use admins::{
+    handle_admin_create_invite, handle_admin_delete_admin, handle_admin_list_admins,
+    handle_admin_list_invites, handle_admin_revoke_invite,
+};
 
 pub(super) use api_keys::{
     handle_admin_channels_api_keys, handle_admin_team_reveal_api_key, handle_admin_teams_api_keys,
