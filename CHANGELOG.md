@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Planned
+- Rule-based routing with content filtering
+- PII masking engine for data compliance
+
+## [0.13.0] - 2026-12-16
+
 The control plane gains real administrator accounts: email + passkey, with
 owner and admin roles, replacing the shared admin key as the way people sign in.
 
@@ -59,10 +65,6 @@ owner and admin roles, replacing the shared admin key as the way people sign in.
 ### Dependencies
 - `webauthn-rs` 0.6 (pure-Rust crypto; no OpenSSL). `webauthn-authenticator-rs`
   as a dev-dependency for end-to-end ceremony tests.
-
-### Planned
-- Rule-based routing with content filtering
-- PII masking engine for data compliance
 
 ## [0.12.2] - 2026-10-16
 
