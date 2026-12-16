@@ -34,3 +34,24 @@
   .channel-col-actions { width: 112px; }
   .channel-col-key { width: 160px; }
 }
+
+/* Connection test inside the channel editor. */
+.channel-test { display: grid; gap: 10px; }
+.channel-test-controls { display: flex; gap: 8px; align-items: center; }
+.channel-test-error { padding: 8px 12px; border-radius: var(--r-sm); background: var(--err-soft); color: var(--err); font-size: 12px; }
+.channel-test-results { display: grid; gap: 8px; transition: opacity 0.15s; }
+.channel-test-results.is-stale .channel-test-row { opacity: 0.55; }
+.channel-test-stale { font-size: 11px; color: var(--warn); }
+.channel-test-row { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); min-width: 0; }
+.channel-test-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.channel-test-meta { color: var(--muted); font-size: 11px; }
+.channel-test-message { font-size: 12px; color: var(--ink-2); }
+.channel-test-detail { font-family: var(--font-mono); font-size: 11px; color: var(--err); overflow-wrap: anywhere; }
+.channel-test-url { font-family: var(--font-mono); font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-test-debug { display: grid; gap: 8px; margin-top: 4px; min-width: 0; }
+.channel-test-debug-inner { display: grid; gap: 8px; margin-top: 8px; }
+.channel-test-debug-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 4px; }
+.channel-test-debug summary { font-size: 11px; color: var(--ink-2); cursor: pointer; user-select: none; }
+.channel-test-pre { margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--ink-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-xs); }
+.channel-test-pre.is-err { color: var(--err); background: var(--err-soft); border-color: transparent; }
+.channel-test-copy { justify-self: start; display: inline-flex; align-items: center; gap: 4px; padding: 0; border: none; background: none; color: var(--brand); font-size: 11px; cursor: pointer; }

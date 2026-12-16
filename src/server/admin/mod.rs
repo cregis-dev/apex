@@ -5,6 +5,7 @@
 
 mod admins;
 mod api_keys;
+mod channel_test;
 mod channels;
 mod routers;
 mod teams;
@@ -18,6 +19,7 @@ pub(super) use admins::{
 pub(super) use api_keys::{
     handle_admin_channels_api_keys, handle_admin_team_reveal_api_key, handle_admin_teams_api_keys,
 };
+pub(super) use channel_test::handle_admin_channel_test;
 pub(super) use channels::{
     handle_admin_channels, handle_admin_create_channel, handle_admin_delete_channel,
     handle_admin_update_channel,

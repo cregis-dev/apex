@@ -32,11 +32,36 @@ const qc = new QueryClient({
 function OpenModeBanner() {
   const { status } = useSession()
   if (!status.open_mode) return null
+  return <OpenModeBannerInner />
+}
+
+function OpenModeBannerInner() {
+  const ref = useRef<HTMLDivElement>(null)
+
+  // The banner sits above modal backdrops; publish its height so modals can
+  // keep their content clear of it (see Modal's padding-top).
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const root = document.documentElement
+    const update = () => root.style.setProperty('--top-banner-height', `${el.getBoundingClientRect().bottom}px`)
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => {
+      observer.disconnect()
+      root.style.removeProperty('--top-banner-height')
+    }
+  }, [])
+
   return (
-    <div role="alert" style={{
+    <div ref={ref} role="alert" style={{
       padding: '8px 24px', fontSize: 12.5, lineHeight: 1.5,
       background: 'var(--err-soft)', color: 'var(--err)',
       borderBottom: '1px solid var(--border)',
+      // Security warning: keep it readable above modal/drawer backdrops
+      // (Modal 900, Drawer 800) but below toasts (1000).
+      position: 'relative', zIndex: 950,
     }}>
       <b>Unprotected:</b> no admin key and no administrator are configured, so anyone who can reach this
       gateway can change it. Run <code>apex admin invite --email you@example.com</code> on the gateway host
