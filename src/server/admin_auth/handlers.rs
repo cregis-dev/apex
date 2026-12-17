@@ -12,7 +12,10 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Uuid};
+use webauthn_rs::prelude::{
+    AuthenticationResult, Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Uuid,
+    WebauthnError,
+};
 
 use crate::database::{AdminStoreError, AdminUser, MAX_PASSKEYS_PER_USER, NewCredential, to_hex};
 
@@ -459,6 +462,10 @@ pub(crate) async fn handle_auth_login_finish(
     };
     let result = match webauthn.finish_passkey_authentication(&req.credential, &auth) {
         Ok(r) => r,
+        Err(WebauthnError::CredentialPossibleCompromise) => {
+            tracing::warn!("Passkey counter regression rejected during ceremony verification");
+            return store_error_response(AdminStoreError::ClonedCredential);
+        }
         Err(e) => return ceremony_failed(e),
     };
     let cred_id = to_hex(result.cred_id().as_ref());
@@ -468,20 +475,7 @@ pub(crate) async fn handle_auth_login_finish(
         &cred_id,
         ttl,
         user_agent(&headers),
-        |stored_json| {
-            let mut pk: Passkey = serde_json::from_str(stored_json)
-                .map_err(|e| AdminStoreError::Db(anyhow::anyhow!("corrupt passkey row: {e}")))?;
-            if matches!(pk.update_credential(&result), Some(false)) {
-                return Err(AdminStoreError::ClonedCredential);
-            }
-            if result.needs_update() {
-                let serialized = serde_json::to_string(&pk)
-                    .map_err(|e| AdminStoreError::Db(anyhow::anyhow!("serialize passkey: {e}")))?;
-                Ok(Some(serialized))
-            } else {
-                Ok(None)
-            }
-        },
+        |stored_json| apply_login_result(stored_json, &result),
     ) {
         Ok(v) => v,
         Err(AdminStoreError::NotFound) => {
@@ -491,6 +485,50 @@ pub(crate) async fn handle_auth_login_finish(
     };
     tracing::info!(target: "admin_audit", actor = %user.email, action = "login", "Administrator signed in");
     signed_in_response(&state, &headers, &user, &token)
+}
+
+#[derive(Deserialize)]
+struct StoredPasskeyCounter {
+    cred: StoredCredentialCounter,
+}
+
+#[derive(Deserialize)]
+struct StoredCredentialCounter {
+    counter: u32,
+}
+
+/// Apply a verified WebAuthn assertion against the live `IMMEDIATE`-locked
+/// database row, enforcing W3C WebAuthn §7.2 Step 21 counter monotonicity:
+/// - Synced passkeys (iCloud Keychain, Touch ID, Google Password Manager,
+///   1Password) permanently emit `signCount = 0` (`counter == 0` and
+///   `stored_counter == 0`); `Passkey::update_credential` returns `Some(false)`
+///   simply to indicate no persisted field changed.
+/// - Hardware / counter-backed authenticators (`counter > 0 || stored_counter > 0`)
+///   must strictly advance `counter > stored_counter`, catching concurrent
+///   replay of an older assertion against a pre-minted login ceremony.
+fn apply_login_result(
+    stored_json: &str,
+    result: &AuthenticationResult,
+) -> Result<Option<String>, AdminStoreError> {
+    let mut pk: Passkey = serde_json::from_str(stored_json)
+        .map_err(|e| AdminStoreError::Db(anyhow::anyhow!("corrupt passkey row: {e}")))?;
+    let stored_counter = serde_json::from_str::<StoredPasskeyCounter>(stored_json)
+        .map_err(|e| AdminStoreError::Db(anyhow::anyhow!("corrupt passkey counter: {e}")))?
+        .cred
+        .counter;
+    let counter = result.counter();
+    if (counter > 0 || stored_counter > 0) && counter <= stored_counter {
+        return Err(AdminStoreError::ClonedCredential);
+    }
+    match pk.update_credential(result) {
+        None => Err(AdminStoreError::NotFound),
+        Some(true) => {
+            let serialized = serde_json::to_string(&pk)
+                .map_err(|e| AdminStoreError::Db(anyhow::anyhow!("serialize passkey: {e}")))?;
+            Ok(Some(serialized))
+        }
+        Some(false) => Ok(None),
+    }
 }
 
 /// `POST /api/cp/auth/logout`
@@ -638,5 +676,118 @@ pub(crate) async fn handle_auth_delete_passkey(
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
         Err(e) => store_error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::test_fixtures::create_test_config;
+    use webauthn_authenticator_rs::WebauthnAuthenticator;
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_rs::prelude::Url;
+
+    fn sample_passkey_and_result() -> (String, AuthenticationResult) {
+        let mut config = create_test_config();
+        config.global.listen = "127.0.0.1:12356".to_string();
+        let webauthn = build_webauthn(&config).unwrap();
+        let origin = Url::parse("http://localhost:12356").unwrap();
+
+        let (ccr, reg_state) = webauthn
+            .start_passkey_registration(
+                Uuid::new_v4(),
+                "owner@example.com",
+                "owner@example.com",
+                None,
+            )
+            .unwrap();
+        let mut soft = SoftPasskey::new(true);
+        let reg_cred = soft.do_registration(origin.clone(), ccr).unwrap();
+        let pk = webauthn
+            .finish_passkey_registration(&reg_cred, &reg_state)
+            .unwrap();
+        let stored_json = serde_json::to_string(&pk).unwrap();
+
+        let (rcr, auth_state) = webauthn
+            .start_passkey_authentication(std::slice::from_ref(&pk))
+            .unwrap();
+        let auth_cred = soft.do_authentication(origin, rcr).unwrap();
+        let res = webauthn
+            .finish_passkey_authentication(&auth_cred, &auth_state)
+            .unwrap();
+        (stored_json, res)
+    }
+
+    fn result_with(
+        base: &AuthenticationResult,
+        counter: u32,
+        backup_eligible: bool,
+        backup_state: bool,
+    ) -> AuthenticationResult {
+        let mut v = serde_json::to_value(base).unwrap();
+        v["counter"] = json!(counter);
+        v["backup_eligible"] = json!(backup_eligible);
+        v["backup_state"] = json!(backup_state);
+        v["needs_update"] = json!(counter > 0 || backup_eligible || backup_state);
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn synced_zero_counter_passkey_succeeds_repeatedly() {
+        let (stored_json, base) = sample_passkey_and_result();
+        let zero = result_with(&base, 0, false, false);
+
+        // Consecutive sign-ins with signCount = 0 are normal for synced passkeys
+        // (iCloud Keychain / Touch ID / Google Password Manager / 1Password).
+        assert_eq!(apply_login_result(&stored_json, &zero).unwrap(), None);
+        assert_eq!(apply_login_result(&stored_json, &zero).unwrap(), None);
+
+        // If backup flags transition while counter stays 0, the updated flags persist.
+        let backed_up = result_with(&base, 0, true, true);
+        let updated_json = apply_login_result(&stored_json, &backed_up)
+            .unwrap()
+            .expect("backup flag upgrade should persist");
+        assert_eq!(apply_login_result(&updated_json, &backed_up).unwrap(), None);
+    }
+
+    #[test]
+    fn hardware_counter_advances_and_rejects_regression() {
+        let (stored_json, base) = sample_passkey_and_result();
+
+        let c1 = result_with(&base, 1, false, false);
+        let json_c1 = apply_login_result(&stored_json, &c1)
+            .unwrap()
+            .expect("counter 0 -> 1 should persist");
+
+        let c3 = result_with(&base, 3, false, false);
+        let json_c3 = apply_login_result(&json_c1, &c3)
+            .unwrap()
+            .expect("counter 1 -> 3 should persist");
+
+        // Equal counter, lower non-zero counter, and dropping back to 0 must all fail.
+        for stale in [3, 2, 1, 0] {
+            let res = result_with(&base, stale, false, false);
+            assert!(
+                matches!(
+                    apply_login_result(&json_c3, &res),
+                    Err(AdminStoreError::ClonedCredential)
+                ),
+                "stale counter {stale} against stored 3 must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_credential_id_returns_not_found() {
+        let (stored_json, base) = sample_passkey_and_result();
+        let mut v = serde_json::to_value(&base).unwrap();
+        v["cred_id"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        v["counter"] = json!(0);
+        let wrong_id: AuthenticationResult = serde_json::from_value(v).unwrap();
+
+        assert!(matches!(
+            apply_login_result(&stored_json, &wrong_id),
+            Err(AdminStoreError::NotFound)
+        ));
     }
 }

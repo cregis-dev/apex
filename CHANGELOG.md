@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Passkey sign-in with synced passkeys.** Signing in with synced passkeys that
+  permanently report a WebAuthn signature counter of `0` (Apple iCloud Keychain /
+  Touch ID, Google Password Manager, 1Password) no longer fails with
+  `"passkey counter anomaly detected; authentication rejected"`. Counter-regression
+  checks remain enforced for hardware / counter-backed authenticators (`signCount > 0`).
+
 ### Planned
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
