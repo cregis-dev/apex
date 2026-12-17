@@ -7,9 +7,11 @@ import Icon from '../components/Icon.tsx'
 import Empty from '../components/Empty.tsx'
 import Modal from '../components/Modal.tsx'
 import { useToast } from '../components/Toast.tsx'
-import { api } from '../lib/api.ts'
+import { api, errorMessage } from '../lib/api.ts'
 import type {
   AdminChannel,
+  ChannelTestRequest,
+  ChannelTestResult,
   CreateChannelRequest,
   PricingRule,
   ProviderTemplate,
@@ -96,6 +98,236 @@ function duplicateSources(rows: ModelMapRow[]): string[] {
 /** A row with exactly one side filled in — almost certainly unfinished. */
 function hasIncompleteRow(rows: ModelMapRow[]): boolean {
   return rows.some((r) => !!r.from.trim() !== !!r.to.trim())
+}
+
+const PROTOCOL_LABEL: Record<ChannelTestResult['protocol'], string> = {
+  // Named after the form fields they probe, not the wire protocol, since an
+  // `anthropic` provider's base URL is itself an Anthropic endpoint.
+  openai: 'Base URL',
+  anthropic: 'Anthropic URL',
+}
+
+/** `scheme://host:port` of a URL, or null when it doesn't parse. */
+function originOf(url: string): string | null {
+  try {
+    return new URL(url.trim()).origin
+  } catch {
+    return null
+  }
+}
+
+const OUTCOME_DOT: Record<ChannelTestResult['outcome'], string> = {
+  ok: 'dot-ok',
+  warn: 'dot-warn',
+  error: 'dot-err',
+  skipped: 'dot-muted',
+}
+
+/** Inputs a test result depends on; a change makes earlier results stale. */
+function testSignature(form: ChannelFormState, model: string): string {
+  return JSON.stringify([
+    form.provider_type, form.base_url.trim(), form.anthropic_base_url.trim(),
+    form.keep_existing_key, form.api_key, rowsToModelMap(form.model_map), model.trim(),
+  ])
+}
+
+/** Plain-text dump of one probe, for pasting into a ticket or chat. */
+function debugReport(r: ChannelTestResult): string {
+  const d = r.debug
+  const lines = [
+    `${PROTOCOL_LABEL[r.protocol]} · ${r.outcome.toUpperCase()}`,
+    `${d?.method ?? ''} ${r.url ?? ''}`.trim(),
+    r.status ? `HTTP ${r.status}${r.latency_ms !== undefined ? ` · ${r.latency_ms} ms` : ''}` : '',
+    r.message,
+    d?.error ? `\nError:\n${d.error}` : '',
+    d?.request_body ? `\nRequest body:\n${d.request_body}` : '',
+    d?.response_headers?.length
+      ? `\nResponse headers:\n${d.response_headers.map(([k, v]) => `${k}: ${v}`).join('\n')}`
+      : '',
+    d?.response_body ? `\nResponse body:\n${d.response_body}` : '',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+/**
+ * Raw exchange for one probe. Failures open with the upstream response (or
+ * transport error) visible, since that's what you debug from.
+ */
+function ProbeDebugView({ result }: { result: ChannelTestResult }) {
+  const { push } = useToast()
+  const d = result.debug!
+  const failed = result.outcome === 'error' || result.outcome === 'warn'
+  const headers = d.response_headers ?? []
+
+  const copy = () => {
+    // navigator.clipboard is undefined on plain-HTTP non-localhost origins.
+    if (!navigator.clipboard?.writeText) {
+      push('Clipboard unavailable here (needs HTTPS) — select the text instead')
+      return
+    }
+    navigator.clipboard.writeText(debugReport(result)).then(
+      () => push('Debug info copied', 'ok'),
+      () => push('Could not copy to clipboard'),
+    )
+  }
+
+  return (
+    <div className="channel-test-debug">
+      {failed && d.error && (
+        <div>
+          <div className="channel-test-debug-label">Error</div>
+          <pre className="channel-test-pre is-err">{d.error}</pre>
+        </div>
+      )}
+      {failed && d.response_body && (
+        <div>
+          <div className="channel-test-debug-label">Response body</div>
+          <pre className="channel-test-pre is-err">{d.response_body}</pre>
+        </div>
+      )}
+      <details>
+        <summary>{failed ? 'Request & response headers' : 'Show raw exchange'}</summary>
+        <div className="channel-test-debug-inner">
+          <div>
+            <div className="channel-test-debug-label">Request</div>
+            <pre className="channel-test-pre">{`${d.method} ${result.url ?? ''}`}{d.request_body ? `\n\n${d.request_body}` : ''}</pre>
+          </div>
+          {headers.length > 0 && (
+            <div>
+              <div className="channel-test-debug-label">Response headers</div>
+              <pre className="channel-test-pre">{headers.map(([k, v]) => `${k}: ${v}`).join('\n')}</pre>
+            </div>
+          )}
+          {!failed && d.response_body && (
+            <div>
+              <div className="channel-test-debug-label">Response body</div>
+              <pre className="channel-test-pre">{d.response_body}</pre>
+            </div>
+          )}
+        </div>
+      </details>
+      <button type="button" className="channel-test-copy" onClick={copy}>
+        <Icon name="copy" size={11} /> Copy debug info
+      </button>
+    </div>
+  )
+}
+
+interface ConnectionTestProps {
+  mode: 'create' | 'edit'
+  /** Saved channel name (edit mode) — lets the server use the stored key. */
+  channelName: string
+  form: ChannelFormState
+  /** Why the test can't run yet, or undefined when it can. */
+  blockedReason?: string
+}
+
+/**
+ * Probes the upstream with the *unsaved* form values, so a wrong base URL or
+ * key shows up here instead of in an agent after the channel is live.
+ */
+function ConnectionTest({ mode, channelName, form, blockedReason }: ConnectionTestProps) {
+  const [model, setModel] = useState('')
+  const [running, setRunning] = useState(false)
+  const [results, setResults] = useState<ChannelTestResult[] | null>(null)
+  const [error, setError] = useState<string | undefined>()
+  const [ranWith, setRanWith] = useState('')
+
+  const stale = results !== null && ranWith !== testSignature(form, model)
+  const modelMap = rowsToModelMap(form.model_map)
+  const suggestions = [...new Set([
+    ...Object.keys(modelMap),
+    ...(results ?? []).flatMap((r) => r.models ?? []),
+  ])]
+
+  async function run() {
+    const body: ChannelTestRequest = {
+      provider_type: form.provider_type,
+      base_url: form.base_url.trim(),
+      anthropic_base_url: form.anthropic_base_url.trim() || null,
+      model_map: Object.keys(modelMap).length ? modelMap : null,
+    }
+    if (model.trim()) body.model = model.trim()
+    if (mode === 'edit') body.name = channelName
+    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
+
+    setRunning(true)
+    setError(undefined)
+    const signature = testSignature(form, model)
+    try {
+      const res = await api.testChannel(body)
+      setResults(res.results)
+      setRanWith(signature)
+    } catch (err) {
+      setResults(null)
+      setError(errorMessage(err))
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  return (
+    <div className="channel-test">
+      <div className="channel-test-controls">
+        <input
+          className="input"
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !blockedReason && !running) void run() }}
+          placeholder="Test model (optional), e.g. MiniMax-M2"
+          list="channel-test-models"
+          aria-label="Test model"
+          style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)' }}
+        />
+        <datalist id="channel-test-models">
+          {suggestions.map((m) => <option key={m} value={m} />)}
+        </datalist>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void run()}
+          disabled={running || !!blockedReason}
+          title={blockedReason}
+          style={{ height: 36, flexShrink: 0 }}
+        >
+          {running
+            ? <span className="spinner" style={{ width: 12, height: 12 }} />
+            : <Icon name="zap" size={12} />}
+          {running ? 'Testing…' : 'Test connection'}
+        </button>
+      </div>
+
+      {error && <div className="channel-test-error">{error}</div>}
+
+      {results && (
+        <div className={`channel-test-results${stale ? ' is-stale' : ''}`} aria-live="polite">
+          {stale && (
+            <div className="channel-test-stale">Settings changed since this test — run it again.</div>
+          )}
+          {results.map((r) => (
+            <div key={r.protocol} className="channel-test-row">
+              <div className="channel-test-head">
+                <span className={`dot ${OUTCOME_DOT[r.outcome]}`} />
+                <strong>{PROTOCOL_LABEL[r.protocol]}</strong>
+                <span className="channel-test-meta">
+                  {[
+                    r.kind === 'models' ? 'GET /models' : r.kind === 'chat' ? '1-token chat' : null,
+                    r.status ? `HTTP ${r.status}` : null,
+                    r.latency_ms !== undefined ? `${r.latency_ms} ms` : null,
+                  ].filter(Boolean).join(' · ')}
+                </span>
+              </div>
+              <div className="channel-test-message">{r.message}</div>
+              {/* Transport errors are shown in full in the debug block below. */}
+              {r.detail && !r.debug?.error && <div className="channel-test-detail">{r.detail}</div>}
+              {r.url && <div className="channel-test-url" title={r.url}>{r.url}</div>}
+              {r.debug && <ProbeDebugView result={r} />}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
 
 interface ChannelFormState {
@@ -209,6 +441,13 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
   const mapDupes = duplicateSources(form.model_map)
   // Block on ambiguity/unfinished input rather than silently dropping a mapping.
   const mapInvalid = mapDupes.length > 0 || hasIncompleteRow(form.model_map)
+  // The server only reuses a saved key for hosts it already goes to.
+  const savedOrigins = [initial.base_url, initial.anthropic_base_url].map(originOf).filter(Boolean)
+  const storedKeyToNewHost = mode === 'edit' && form.keep_existing_key
+    && [form.base_url, form.anthropic_base_url]
+      .filter((u) => u.trim())
+      .map(originOf)
+      .some((o) => o !== null && !savedOrigins.includes(o))
 
   return (
     <Modal
@@ -327,6 +566,23 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
               style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
             />
           )}
+        </Field>
+
+        <Field
+          label="Connection test"
+          hint="Runs from the gateway with the values above, before saving. Without a model it lists /models (no tokens used); with one it sends a 1-token chat request to each endpoint."
+        >
+          <ConnectionTest
+            mode={mode}
+            channelName={initial.name}
+            form={form}
+            blockedReason={baseInvalid
+              ? 'Enter a base URL first'
+              : keyInvalid ? 'Enter an API key first'
+              : storedKeyToNewHost
+                ? 'The host changed — tick “Replace the current key” and enter the key to test a new host'
+                : undefined}
+          />
         </Field>
 
         <Field

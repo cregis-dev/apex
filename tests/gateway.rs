@@ -591,3 +591,338 @@ async fn e2e_retry_succeeds_after_transient_upstream_failures() {
         "expected two failed attempts then a success on the same channel"
     );
 }
+
+/// Upstream stub for the channel connection test: records method, path, the
+/// auth headers and body of every request, and replies with `status`/`body`.
+async fn spawn_probe_upstream(
+    status: StatusCode,
+    body: &'static str,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_for_app = seen.clone();
+    let app = axum::Router::new().fallback(move |req: axum::http::Request<Body>| {
+        let seen = seen_for_app.clone();
+        async move {
+            let (parts, body_stream) = req.into_parts();
+            let bytes = axum::body::to_bytes(body_stream, usize::MAX).await.unwrap();
+            let header = |name: &str| {
+                parts
+                    .headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            seen.lock().unwrap().push(json!({
+                "method": parts.method.to_string(),
+                "path": parts.uri.path(),
+                "authorization": header("authorization"),
+                "x_api_key": header("x-api-key"),
+                "body": String::from_utf8_lossy(&bytes),
+            }));
+            (status, [("content-type", "application/json")], body)
+        }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, seen)
+}
+
+async fn post_channel_test(
+    app: axum::Router,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/admin/channel-test")
+        .header("Authorization", "Bearer admin-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let (status, text) = response_text(resp).await;
+    (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+}
+
+fn admin_config() -> apex::config::Config {
+    let mut config = base_config();
+    config.global.auth_keys = vec!["admin-key".to_string()];
+    config
+}
+
+/// Without a model the test lists `/models` with the unsaved form key — it
+/// must not need the channel to exist, and the key must never be echoed back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_lists_models_for_unsaved_channel() {
+    let (upstream, seen) = spawn_probe_upstream(
+        StatusCode::OK,
+        r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#,
+    )
+    .await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    let (status, body) = post_channel_test(
+        app,
+        json!({
+            "provider_type": "openai",
+            "base_url": format!("{}/v1", base_url(upstream)),
+            "api_key": "sk-form-key",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "no anthropic URL ⇒ only the OpenAI probe");
+    assert_eq!(results[0]["outcome"], "ok", "{body}");
+    assert_eq!(results[0]["kind"], "models");
+    assert_eq!(results[0]["models"], json!(["gpt-4o", "gpt-4o-mini"]));
+    assert!(!body.to_string().contains("sk-form-key"));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0]["method"], "GET");
+    assert_eq!(
+        seen[0]["path"], "/v1/models",
+        "base /v1 must be de-duplicated"
+    );
+    assert_eq!(seen[0]["authorization"], "Bearer sk-form-key");
+}
+
+/// Editing a saved channel: the form has no plaintext key, so the stored one
+/// is used. With a model, both endpoints get a 1-token chat request, with the
+/// form's model_map applied just like real traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_uses_stored_key_and_probes_both_protocols() {
+    let (upstream, seen) = spawn_probe_upstream(StatusCode::OK, r#"{"id":"x"}"#).await;
+    let mut config = admin_config();
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "dual".to_string(),
+        provider_type: ProviderType::CustomDual,
+        base_url: format!("{}/v1", base_url(upstream)),
+        api_key: "sk-stored".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+    let app = build_app(build_state(config).unwrap());
+
+    let (status, body) = post_channel_test(
+        app,
+        json!({
+            "name": "dual",
+            "provider_type": "custom_dual",
+            "base_url": format!("{}/v1", base_url(upstream)),
+            "anthropic_base_url": format!("{}/anthropic", base_url(upstream)),
+            "model_map": { "alias": "real-model" },
+            "model": "alias",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{body}");
+    assert!(results.iter().all(|r| r["outcome"] == "ok"), "{body}");
+
+    let seen = seen.lock().unwrap();
+    let openai = seen
+        .iter()
+        .find(|r| r["path"] == "/v1/chat/completions")
+        .unwrap();
+    assert_eq!(openai["authorization"], "Bearer sk-stored");
+    assert!(openai["body"].as_str().unwrap().contains("real-model"));
+    let anthropic = seen
+        .iter()
+        .find(|r| r["path"] == "/anthropic/v1/messages")
+        .unwrap();
+    assert_eq!(anthropic["x_api_key"], "sk-stored");
+    assert!(
+        anthropic["body"]
+            .as_str()
+            .unwrap()
+            .contains("\"max_tokens\":1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_reports_rejected_key_and_unreachable_host() {
+    let (upstream, _) = spawn_probe_upstream(
+        StatusCode::UNAUTHORIZED,
+        r#"{"error":{"message":"invalid key sk-bad-key"}}"#,
+    )
+    .await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    let (_, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "openai",
+            "base_url": base_url(upstream),
+            "api_key": "sk-bad-key",
+        }),
+    )
+    .await;
+    let result = &body["results"][0];
+    assert_eq!(result["outcome"], "error", "{body}");
+    assert_eq!(result["status"], 401);
+    assert!(result["message"].as_str().unwrap().contains("API key"));
+    assert_eq!(result["detail"], "invalid key ***", "key must be redacted");
+    let raw = result["debug"]["response_body"].as_str().unwrap();
+    assert!(raw.contains("invalid key ***"), "{raw}");
+    assert_eq!(result["debug"]["method"], "GET");
+    assert!(!body.to_string().contains("sk-bad-key"), "{body}");
+
+    // Bind then drop a listener so the port is (almost certainly) closed.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (_, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "openai",
+            "base_url": base_url(closed),
+            "api_key": "sk-x",
+        }),
+    )
+    .await;
+    let result = &body["results"][0];
+    assert_eq!(result["outcome"], "error", "{body}");
+    assert!(result.get("status").is_none(), "{body}");
+    assert!(result["debug"]["error"].as_str().is_some(), "{body}");
+
+    // An unsaved channel needs a key; a missing saved channel is a 404.
+    let (status, _) = post_channel_test(
+        app.clone(),
+        json!({ "provider_type": "openai", "base_url": "http://x.invalid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_channel_test(
+        app,
+        json!({ "name": "nope", "provider_type": "openai", "base_url": "http://x.invalid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A saved key must not be sendable to an arbitrary host: probing a new host
+/// requires re-entering the key, otherwise an admin could harvest it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_refuses_stored_key_for_a_new_host() {
+    let (upstream, seen) = spawn_probe_upstream(StatusCode::OK, r#"{"data":[]}"#).await;
+    let mut config = admin_config();
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "saved".to_string(),
+        provider_type: ProviderType::Openai,
+        base_url: "https://api.openai.com/v1".to_string(),
+        api_key: "sk-stored-secret".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+    let app = build_app(build_state(config).unwrap());
+
+    let (status, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "name": "saved",
+            "provider_type": "openai",
+            "base_url": format!("{}/v1", base_url(upstream)),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("enter the API key"), "{body}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing may be sent upstream"
+    );
+
+    // Supplying the key explicitly is fine.
+    let (status, body) = post_channel_test(
+        app,
+        json!({
+            "name": "saved",
+            "provider_type": "openai",
+            "base_url": format!("{}/v1", base_url(upstream)),
+            "api_key": "sk-typed",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen.lock().unwrap()[0]["authorization"], "Bearer sk-typed");
+}
+
+/// Errors embedded in a 200 body end up in `message`; they must be redacted
+/// too. Also covers the route requiring admin auth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_redacts_embedded_errors_and_requires_auth() {
+    let (upstream, _) = spawn_probe_upstream(
+        StatusCode::OK,
+        r#"{"base_resp":{"status_code":1004,"status_msg":"login fail: sk-leaky-key-123"}}"#,
+    )
+    .await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    let (_, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "minimax",
+            "base_url": format!("{}/v1", base_url(upstream)),
+            "api_key": "sk-leaky-key-123",
+            "model": "MiniMax-M2",
+        }),
+    )
+    .await;
+    assert_eq!(body["results"][0]["outcome"], "error", "{body}");
+    assert!(
+        body["results"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("login fail: ***"),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("sk-leaky-key-123"), "{body}");
+
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/admin/channel-test")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"provider_type": "openai", "base_url": "http://x.invalid", "api_key": "k"})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The Gemini adapter targets the OpenAI-compat surface under `openai/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_follows_gemini_openai_compat_path() {
+    let (upstream, seen) =
+        spawn_probe_upstream(StatusCode::OK, r#"{"data":[{"id":"gemini-2.5-pro"}]}"#).await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    let (_, body) = post_channel_test(
+        app,
+        json!({
+            "provider_type": "gemini",
+            "base_url": format!("{}/v1beta", base_url(upstream)),
+            "api_key": "g-key",
+        }),
+    )
+    .await;
+    assert_eq!(body["results"][0]["outcome"], "ok", "{body}");
+    assert_eq!(seen.lock().unwrap()[0]["path"], "/v1beta/openai/models");
+}

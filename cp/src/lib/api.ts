@@ -4,7 +4,7 @@ import type {
   AdminListResponse, AdminChannel, AdminRouter, AdminTeam,
   ChannelApiKeyEntry, TeamApiKeyEntry, ProviderTemplate,
   CreateTeamRequest, UpdateTeamRequest,
-  CreateChannelRequest, UpdateChannelRequest,
+  CreateChannelRequest, UpdateChannelRequest, ChannelTestRequest, ChannelTestResult,
   CreateRouterRequest, UpdateRouterRequest,
   CpInfo, PricingConfig, LogEntry,
   AuthStatus, AdminMe, AdminUserRow, AdminInviteRow, CreatedInvite, PasskeyRow,
@@ -99,6 +99,9 @@ export const api = {
 
   deleteChannel: (name: string) =>
     req<{ deleted: string }>('DELETE', `/admin/channels/${encodeURIComponent(name)}`),
+
+  testChannel: (body: ChannelTestRequest) =>
+    req<{ results: ChannelTestResult[] }>('POST', '/admin/channel-test', body),
 
   routers: () =>
     req<AdminListResponse<AdminRouter>>('GET', '/admin/routers'),

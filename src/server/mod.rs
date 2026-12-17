@@ -22,13 +22,13 @@ mod test_fixtures;
 #[allow(unused_imports)] // used by the `apex admin` CLI (bin target only)
 pub(crate) use admin::invite_link;
 use admin::{
-    handle_admin_channels, handle_admin_channels_api_keys, handle_admin_create_channel,
-    handle_admin_create_invite, handle_admin_create_router, handle_admin_create_team,
-    handle_admin_delete_admin, handle_admin_delete_channel, handle_admin_delete_router,
-    handle_admin_delete_team, handle_admin_list_admins, handle_admin_list_invites,
-    handle_admin_revoke_invite, handle_admin_routers, handle_admin_team_reveal_api_key,
-    handle_admin_teams, handle_admin_teams_api_keys, handle_admin_update_channel,
-    handle_admin_update_router, handle_admin_update_team,
+    handle_admin_channel_test, handle_admin_channels, handle_admin_channels_api_keys,
+    handle_admin_create_channel, handle_admin_create_invite, handle_admin_create_router,
+    handle_admin_create_team, handle_admin_delete_admin, handle_admin_delete_channel,
+    handle_admin_delete_router, handle_admin_delete_team, handle_admin_list_admins,
+    handle_admin_list_invites, handle_admin_revoke_invite, handle_admin_routers,
+    handle_admin_team_reveal_api_key, handle_admin_teams, handle_admin_teams_api_keys,
+    handle_admin_update_channel, handle_admin_update_router, handle_admin_update_team,
 };
 use admin_auth::{
     AdminAuthState, handle_auth_add_passkey_finish, handle_auth_add_passkey_start,
@@ -437,6 +437,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/admin/channels/:channel_name",
             patch(handle_admin_update_channel).delete(handle_admin_delete_channel),
         )
+        // Probe a channel's upstream with unsaved form values. Kept off the
+        // `/admin/channels/*` prefix so it can't shadow a channel named `test`.
+        .route("/admin/channel-test", post(handle_admin_channel_test))
         .route(
             "/admin/pricing",
             get(handle_admin_get_pricing).put(handle_admin_put_pricing),

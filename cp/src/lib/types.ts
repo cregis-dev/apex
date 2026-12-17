@@ -331,6 +331,42 @@ export interface CreateChannelRequest {
   pricing?: string | null
 }
 
+/** Body of `POST /admin/channel-test` — unsaved form values. */
+export interface ChannelTestRequest {
+  /** Existing channel whose stored key/headers fill in omitted fields. */
+  name?: string
+  provider_type: ProviderType
+  base_url: string
+  anthropic_base_url?: string | null
+  /** Omit to use the stored key of `name`. */
+  api_key?: string
+  model_map?: Record<string, string> | null
+  /** Model for a 1-token chat probe; omit to only list /models. */
+  model?: string
+}
+
+export type ChannelTestOutcome = 'ok' | 'warn' | 'error' | 'skipped'
+
+export interface ChannelTestResult {
+  protocol: 'openai' | 'anthropic'
+  kind?: 'models' | 'chat'
+  outcome: ChannelTestOutcome
+  status?: number
+  latency_ms?: number
+  url?: string
+  message: string
+  detail?: string
+  /** What went over the wire (key redacted, bodies truncated). */
+  debug?: {
+    method: string
+    request_body?: string
+    response_headers?: [string, string][]
+    response_body?: string
+    error?: string
+  }
+  models?: string[]
+}
+
 export interface UpdateChannelRequest {
   provider_type?: ProviderType
   base_url?: string
