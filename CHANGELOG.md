@@ -7,16 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Planned
+- Rule-based routing with content filtering
+- PII masking engine for data compliance
+
+## [0.14.0] - 2026-12-17
+
+Channels can now be tested straight from the control plane before saving, and
+synced passkeys (`signCount = 0`) sign in cleanly.
+
+### Added
+- **Channel connection test in the control plane.** The Create / Edit Channel
+  modal gains a pre-save connection test backed by `POST /admin/channel-test`
+  (#74). Probes run through the production `prepare_request` pipeline so base
+  URL path joining, dual-protocol rewriting, authentication headers, and
+  `model_map` behave identically to live traffic.
+  - Supports zero-token `GET /models` model-discovery probes (populating model
+    suggestions in the form) as well as 1-token chat probes across both the
+    OpenAI-compatible `base_url` and optional `anthropic_base_url`.
+  - Surfaces redacted wire-level debug details (request payload, response
+    status & headers, response body capped at 1 MiB, and transport error chain)
+    when diagnosing upstream misconfigurations.
+
 ### Fixed
 - **Passkey sign-in with synced passkeys.** Signing in with synced passkeys that
   permanently report a WebAuthn signature counter of `0` (Apple iCloud Keychain /
   Touch ID, Google Password Manager, 1Password) no longer fails with
-  `"passkey counter anomaly detected; authentication rejected"`. Counter-regression
-  checks remain enforced for hardware / counter-backed authenticators (`signCount > 0`).
+  `"passkey counter anomaly detected; authentication rejected"` (#75).
+  Counter-regression checks remain enforced for hardware / counter-backed
+  authenticators (`signCount > 0`).
+- Keep the open-mode warning banner readable above modal backdrops without
+  overlapping modal headers on short viewports (#74).
 
-### Planned
-- Rule-based routing with content filtering
-- PII masking engine for data compliance
+### Security
+- `POST /admin/channel-test` redacts API keys and custom header secrets from
+  returned debug output and enforces same-origin matching before reusing a
+  stored channel's API key on an unsaved URL (#74).
 
 ## [0.13.0] - 2026-12-16
 
