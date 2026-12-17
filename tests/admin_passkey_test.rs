@@ -623,3 +623,371 @@ async fn open_mode_until_first_admin_then_locked() {
     let status = call(&app, "GET", "/api/cp/auth/status", &[], None).await;
     assert_eq!(status.body["open_mode"], false);
 }
+
+/// Minimal ES256 software passkey that emulates synced cloud passkeys (Apple
+/// iCloud Keychain / Touch ID, Google Password Manager, 1Password):
+/// `BE = 1` (backup-eligible), configurable `BS` (backed-up), `UV = 1`, `UP = 1`,
+/// and `signCount = 0` permanently on registration and every assertion.
+struct SyncedZeroCounterPasskey {
+    cred_id: [u8; 32],
+    signing_key: crypto_glue::ecdsa_p256::EcdsaP256SigningKey,
+    public_x: Vec<u8>,
+    public_y: Vec<u8>,
+    backed_up: bool,
+}
+
+impl SyncedZeroCounterPasskey {
+    fn new(backed_up: bool) -> Self {
+        use crypto_glue::ecdsa_p256::{self, EcdsaP256PublicSec1Point, EcdsaP256SigningKey};
+        use crypto_glue::rand::{self, Rng};
+
+        let mut cred_id = [0u8; 32];
+        rand::rng().fill_bytes(&mut cred_id);
+        let key = ecdsa_p256::new_key();
+        let point = EcdsaP256PublicSec1Point::from(key.public_key());
+        let public_x = point.x().unwrap().to_vec();
+        let public_y = point.y().unwrap().to_vec();
+        let signing_key = EcdsaP256SigningKey::from(&key);
+        Self {
+            cred_id,
+            signing_key,
+            public_x,
+            public_y,
+            backed_up,
+        }
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        use crypto_glue::s256::Sha256;
+        use crypto_glue::traits::Digest;
+        Sha256::digest(bytes).into()
+    }
+
+    fn register_json(&self, options: &Value) -> Value {
+        let pk = &options["publicKey"];
+        let challenge = pk["challenge"].as_str().expect("challenge");
+        let rp_id = pk["rp"]["id"].as_str().expect("rp.id");
+
+        let client_data_json = json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": ORIGIN,
+            "crossOrigin": false,
+        })
+        .to_string();
+
+        // COSE_Key (ES256 / P-256): { 1: 2, 3: -7, -1: 1, -2: x(32), -3: y(32) }
+        let mut cose_key = vec![
+            0xa5, // map(5)
+            0x01, 0x02, // 1 (kty): 2 (EC2)
+            0x03, 0x26, // 3 (alg): -7 (ES256)
+            0x20, 0x01, // -1 (crv): 1 (P-256)
+            0x21, 0x58, 0x20, // -2 (x): bstr(32)
+        ];
+        cose_key.extend_from_slice(&self.public_x);
+        cose_key.extend_from_slice(&[0x22, 0x58, 0x20]); // -3 (y): bstr(32)
+        cose_key.extend_from_slice(&self.public_y);
+
+        // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10?) | AT(0x40)
+        let flags: u8 = 0x01 | 0x04 | 0x08 | if self.backed_up { 0x10 } else { 0x00 } | 0x40;
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Self::sha256(rp_id.as_bytes()));
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&0u32.to_be_bytes()); // signCount = 0
+        auth_data.extend_from_slice(&[0u8; 16]); // AAGUID
+        auth_data.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(&self.cred_id);
+        auth_data.extend_from_slice(&cose_key);
+
+        // Attestation object: { "fmt": "none", "attStmt": {}, "authData": bstr }
+        assert!(auth_data.len() < 256);
+        let mut attestation_object = vec![
+            0xa3, // map(3)
+            0x63,
+            b'f',
+            b'm',
+            b't',
+            0x64,
+            b'n',
+            b'o',
+            b'n',
+            b'e', // "fmt": "none"
+            0x67,
+            b'a',
+            b't',
+            b't',
+            b'S',
+            b't',
+            b'm',
+            b't',
+            0xa0, // "attStmt": {}
+            0x68,
+            b'a',
+            b'u',
+            b't',
+            b'h',
+            b'D',
+            b'a',
+            b't',
+            b'a',
+            0x58,
+            auth_data.len() as u8,
+        ];
+        attestation_object.extend_from_slice(&auth_data);
+
+        let id = Self::b64(&self.cred_id);
+        json!({
+            "id": id,
+            "rawId": id,
+            "type": "public-key",
+            "response": {
+                "attestationObject": Self::b64(&attestation_object),
+                "clientDataJSON": Self::b64(client_data_json.as_bytes()),
+            },
+            "extensions": {},
+        })
+    }
+
+    fn authenticate_json(&self, options: &Value) -> Value {
+        use crypto_glue::ecdsa_p256::EcdsaP256Signature;
+        use crypto_glue::traits::Signer;
+
+        let pk = &options["publicKey"];
+        let challenge = pk["challenge"].as_str().expect("challenge");
+        let rp_id = pk["rpId"].as_str().expect("rpId");
+
+        let client_data_json = json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": ORIGIN,
+            "crossOrigin": false,
+        })
+        .to_string();
+        let client_data_hash = Self::sha256(client_data_json.as_bytes());
+
+        // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10?)
+        let flags: u8 = 0x01 | 0x04 | 0x08 | if self.backed_up { 0x10 } else { 0x00 };
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&Self::sha256(rp_id.as_bytes()));
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&0u32.to_be_bytes()); // signCount = 0 ALWAYS
+
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&client_data_hash);
+        let sig: EcdsaP256Signature = self.signing_key.sign(&signed);
+
+        let id = Self::b64(&self.cred_id);
+        json!({
+            "id": id,
+            "rawId": id,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": Self::b64(&auth_data),
+                "clientDataJSON": Self::b64(client_data_json.as_bytes()),
+                "signature": Self::b64(sig.to_der().as_bytes()),
+            },
+            "extensions": {},
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synced_zero_counter_passkey_allows_repeated_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.global.auth_keys = vec![ADMIN_KEY.to_string()];
+    config.data_dir = dir.path().to_string_lossy().to_string();
+    let app = build_app(build_state(config).unwrap());
+
+    let key = format!("Bearer {ADMIN_KEY}");
+    let key_hdr = [("authorization", key.as_str()), ("origin", ORIGIN)];
+    let origin = [("origin", ORIGIN)];
+
+    // Register initial owner with a synced passkey (BE=1, BS=0 initially, signCount=0).
+    let mut synced = SyncedZeroCounterPasskey::new(false);
+    let boot_start = call(
+        &app,
+        "POST",
+        "/api/cp/auth/bootstrap/start",
+        &key_hdr,
+        Some(json!({ "email": "owner@example.com" })),
+    )
+    .await;
+    assert_eq!(boot_start.status, StatusCode::OK, "{}", boot_start.body);
+    let reg_cred = synced.register_json(&boot_start.body["options"]);
+    let boot_finish = call(
+        &app,
+        "POST",
+        "/api/cp/auth/bootstrap/finish",
+        &key_hdr,
+        Some(json!({
+            "ceremony_id": boot_start.body["ceremony_id"],
+            "credential": reg_cred,
+            "label": "iCloud Keychain",
+        })),
+    )
+    .await;
+    assert_eq!(boot_finish.status, StatusCode::OK, "{}", boot_finish.body);
+
+    // Consecutive sign-ins with signCount = 0 (unchanged flags, then BS 0 -> 1, then unchanged BS=1)
+    // must all succeed instead of tripping false-positive ClonedCredential.
+    for (attempt, backed_up) in [(1, false), (2, false), (3, true), (4, true)] {
+        synced.backed_up = backed_up;
+        let start = call(
+            &app,
+            "POST",
+            "/api/cp/auth/login/start",
+            &origin,
+            Some(json!({ "email": "owner@example.com" })),
+        )
+        .await;
+        assert_eq!(
+            start.status,
+            StatusCode::OK,
+            "attempt {attempt}: {}",
+            start.body
+        );
+        let assertion = synced.authenticate_json(&start.body["options"]);
+        let finish = call(
+            &app,
+            "POST",
+            "/api/cp/auth/login/finish",
+            &origin,
+            Some(json!({
+                "ceremony_id": start.body["ceremony_id"],
+                "credential": assertion,
+            })),
+        )
+        .await;
+        assert_eq!(
+            finish.status,
+            StatusCode::OK,
+            "synced passkey login attempt {attempt} failed: {}",
+            finish.body
+        );
+        let cookie = finish.cookie.expect("session cookie on synced login");
+        let authed = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+        assert_eq!(
+            call(&app, "GET", "/admin/teams", &authed, None)
+                .await
+                .status,
+            StatusCode::OK
+        );
+        let passkeys = call(&app, "GET", "/api/cp/auth/passkeys", &authed, None).await;
+        assert_eq!(passkeys.status, StatusCode::OK);
+        assert!(
+            passkeys.body["data"][0]["last_used_at"].is_number(),
+            "last_used_at should be stamped even when passkey_json does not change"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_passkey_counter_regression_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.global.auth_keys = vec![ADMIN_KEY.to_string()];
+    config.data_dir = dir.path().to_string_lossy().to_string();
+    let app = build_app(build_state(config).unwrap());
+
+    let key = format!("Bearer {ADMIN_KEY}");
+    let key_hdr = [("authorization", key.as_str()), ("origin", ORIGIN)];
+    let origin = [("origin", ORIGIN)];
+
+    let mut hw_key = SoftPasskey::new(true);
+    let boot = register(
+        &app,
+        &mut hw_key,
+        "/api/cp/auth/bootstrap/start",
+        "/api/cp/auth/bootstrap/finish",
+        &key_hdr,
+        Some(json!({ "email": "owner@example.com" })),
+    )
+    .await;
+    assert_eq!(boot.status, StatusCode::OK, "{}", boot.body);
+
+    // First sign-in advances stored counter from 0 -> 1.
+    let first = login(&app, &mut hw_key, "owner@example.com").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+
+    // Start two concurrent login ceremonies while stored counter is 1.
+    let c_old = call(
+        &app,
+        "POST",
+        "/api/cp/auth/login/start",
+        &origin,
+        Some(json!({ "email": "owner@example.com" })),
+    )
+    .await;
+    let c_new = call(
+        &app,
+        "POST",
+        "/api/cp/auth/login/start",
+        &origin,
+        Some(json!({ "email": "owner@example.com" })),
+    )
+    .await;
+    assert_eq!(c_old.status, StatusCode::OK);
+    assert_eq!(c_new.status, StatusCode::OK);
+
+    // Sign c_old at counter = 2, then c_new at counter = 3.
+    let opts_old: RequestChallengeResponse =
+        serde_json::from_value(c_old.body["options"].clone()).unwrap();
+    let cred_counter_2 = hw_key
+        .do_authentication(Url::parse(ORIGIN).unwrap(), opts_old)
+        .unwrap();
+
+    let opts_new: RequestChallengeResponse =
+        serde_json::from_value(c_new.body["options"].clone()).unwrap();
+    let cred_counter_3 = hw_key
+        .do_authentication(Url::parse(ORIGIN).unwrap(), opts_new)
+        .unwrap();
+
+    // Finish c_new FIRST so the live SQLite credential row advances to counter = 3.
+    let finish_new = call(
+        &app,
+        "POST",
+        "/api/cp/auth/login/finish",
+        &origin,
+        Some(json!({
+            "ceremony_id": c_new.body["ceremony_id"],
+            "credential": cred_counter_3,
+        })),
+    )
+    .await;
+    assert_eq!(finish_new.status, StatusCode::OK, "{}", finish_new.body);
+
+    // Now finishing c_old (counter = 2 against ceremony snapshot 1, but live DB is 3)
+    // must be rejected as a counter anomaly with 401 and no session cookie.
+    let finish_old = call(
+        &app,
+        "POST",
+        "/api/cp/auth/login/finish",
+        &origin,
+        Some(json!({
+            "ceremony_id": c_old.body["ceremony_id"],
+            "credential": cred_counter_2,
+        })),
+    )
+    .await;
+    assert_eq!(
+        finish_old.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        finish_old.body
+    );
+    assert!(finish_old.cookie.is_none());
+    assert!(
+        finish_old.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("counter anomaly"),
+        "unexpected error body: {}",
+        finish_old.body
+    );
+}
