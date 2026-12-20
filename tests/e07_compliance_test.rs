@@ -707,3 +707,79 @@ async fn test_pii_blocking_on_gemini_native_route_returns_gemini_error_shape() {
             .contains("credit_card")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_percent_encoded_gemini_native_paths_cannot_bypass_pii_blocking() {
+    let (upstream, captures) = spawn_upstream_capture(StatusCode::OK, r#"{"candidates":[]}"#).await;
+
+    let mut config = base_config();
+    config.compliance = Some(Compliance {
+        enabled: true,
+        rules: vec![],
+    });
+
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "gemini_ch".to_string(),
+        provider_type: ProviderType::Gemini,
+        base_url: format!("{}/v1beta", base_url(upstream)),
+        api_key: "g-key".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+
+    std::sync::Arc::make_mut(&mut config.routers).push(GatewayRouter {
+        name: "gemini_router".to_string(),
+        channels: vec![],
+        strategy: "priority".to_string(),
+        metadata: None,
+        fallback_channels: vec![],
+        rules: vec![RouterRule {
+            session_affinity: false,
+            match_spec: MatchSpec {
+                models: vec!["*".to_string()],
+            },
+            channels: vec![TargetChannel {
+                name: "gemini_ch".to_string(),
+                weight: 1,
+            }],
+            strategy: "priority".to_string(),
+        }],
+    });
+
+    let app = build_app(build_state(config).expect("Failed to build state"));
+
+    for encoded_uri in [
+        "/gemini/v1beta/%6dodels/gemini-2.5-pro:generateContent",
+        "/gemini/v1beta/models/gemini-2.5-pro%3AgenerateContent",
+        "/gemini/v1beta%2Fmodels%2Fgemini-2.5-pro:generateContent",
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(encoded_uri)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Card: 1234-5678-9012-3456"}]}
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+            "percent-encoded URI {encoded_uri} must not reach upstream (got {})",
+            resp.status()
+        );
+    }
+
+    assert!(
+        captures.lock().unwrap().is_empty(),
+        "no percent-encoded bypass request may reach the upstream provider"
+    );
+}
