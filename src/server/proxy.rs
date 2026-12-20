@@ -37,10 +37,18 @@ pub(super) async fn handle_anthropic(
 
 pub(super) async fn handle_gemini_native(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path(path): axum::extract::Path<String>,
     req: Request<Body>,
 ) -> Response<Body> {
-    let route = match validate_gemini_native_route(req.method(), &path) {
+    // Validate against the raw URI path (`req.uri().path()`) rather than a
+    // percent-decoded `Path<String>` extractor so `compliance_middleware` and
+    // `pipeline.rs` inspect and forward the exact same path representation (no
+    // percent-encoding parser differential bypass).
+    let raw_subpath = req
+        .uri()
+        .path()
+        .strip_prefix("/gemini/")
+        .unwrap_or_default();
+    let route = match validate_gemini_native_route(req.method(), raw_subpath) {
         Some(route) => route,
         None => {
             return gemini_native_error_response(
@@ -223,6 +231,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         let req = Request::builder()
@@ -260,6 +269,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         let req = Request::builder()
@@ -331,6 +341,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         // Request with model "gpt-4" -> should go to ch2 (Anthropic)
@@ -385,6 +396,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         // 1. Valid Request (Correct Key, Allowed Model)
@@ -466,6 +478,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
         (state, dir)
     }

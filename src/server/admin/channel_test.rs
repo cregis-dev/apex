@@ -168,6 +168,11 @@ pub(crate) async fn handle_admin_channel_test(
         return error_response(StatusCode::BAD_REQUEST, "base_url must not be empty");
     }
 
+    let block_private = state.config.read().unwrap().global.block_private_upstreams;
+    if let Err(msg) = crate::utils::validate_upstream_url(&base_url, block_private) {
+        return error_response(StatusCode::BAD_REQUEST, &msg);
+    }
+
     let stored = payload.name.as_deref().and_then(|name| {
         let config = state.config.read().unwrap();
         config.channels.iter().find(|c| c.name == name).cloned()
@@ -180,6 +185,11 @@ pub(crate) async fn handle_admin_channel_test(
         .anthropic_base_url
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    if let Some(ref anthropic_url) = anthropic_base_url
+        && let Err(msg) = crate::utils::validate_upstream_url(anthropic_url, block_private)
+    {
+        return error_response(StatusCode::BAD_REQUEST, &msg);
+    }
 
     let form_key = payload.api_key.filter(|k| !k.trim().is_empty());
     let uses_stored_key = form_key.is_none();
@@ -360,6 +370,10 @@ async fn probe(
         }
     };
     let url = display_url(&prepared.url);
+    let block_private = state.config.read().unwrap().global.block_private_upstreams;
+    if let Err(msg) = crate::utils::verify_upstream_target(&prepared.url, block_private).await {
+        return fail(redact(&msg, secrets), Some(url));
+    }
     let mut debug = ProbeDebug {
         method: method.to_string(),
         request_body: (!prepared.body.is_empty()).then(|| raw_text(&prepared.body, secrets)),

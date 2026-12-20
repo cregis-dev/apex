@@ -9,8 +9,8 @@ use tracing::warn;
 /// - Phone: US/Canada format with various separators
 /// - Credit Card: 16-digit with optional separators (no Luhn validation for performance)
 /// - IP Address: IPv4 standard pattern
-static BUILTIN_PATTERNS: Lazy<Vec<PiiRule>> = Lazy::new(|| {
-    vec![
+static BUILTIN_PATTERNS: Lazy<Vec<(PiiRule, Regex)>> = Lazy::new(|| {
+    let rules = vec![
         PiiRule {
             name: "email".to_string(),
             // Improved: More restrictive email pattern to reduce false positives
@@ -42,7 +42,11 @@ static BUILTIN_PATTERNS: Lazy<Vec<PiiRule>> = Lazy::new(|| {
             mask_char: '*',
             replace_with: None,
         },
-    ]
+    ];
+    rules
+        .into_iter()
+        .filter_map(|rule| Regex::new(&rule.pattern).ok().map(|re| (rule, re)))
+        .collect()
 });
 
 /// PII detection result
@@ -69,20 +73,12 @@ impl PiiProcessor {
 
         match compliance {
             None => {
-                // Default: use built-in rules for basic protection
-                for rule in BUILTIN_PATTERNS.iter() {
-                    if let Ok(regex) = Regex::new(&rule.pattern) {
-                        compiled_rules.push((rule.clone(), regex));
-                    }
-                }
+                // Default: use pre-compiled built-in rules for basic protection
+                compiled_rules.extend(BUILTIN_PATTERNS.iter().cloned());
             }
             Some(config) if config.enabled => {
-                // Enabled: use built-in + custom rules
-                for rule in BUILTIN_PATTERNS.iter() {
-                    if let Ok(regex) = Regex::new(&rule.pattern) {
-                        compiled_rules.push((rule.clone(), regex));
-                    }
-                }
+                // Enabled: use pre-compiled built-in + custom rules
+                compiled_rules.extend(BUILTIN_PATTERNS.iter().cloned());
 
                 for rule in &config.rules {
                     match Regex::new(&rule.pattern) {

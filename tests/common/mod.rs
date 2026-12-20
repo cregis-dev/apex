@@ -35,6 +35,7 @@ pub fn base_config() -> Config {
             gemini_replay: apex::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
             admin_auth: Default::default(),
+            block_private_upstreams: false,
         },
         metrics: Metrics {
             enabled: true,

@@ -926,3 +926,131 @@ async fn channel_test_follows_gemini_openai_compat_path() {
     assert_eq!(body["results"][0]["outcome"], "ok", "{body}");
     assert_eq!(seen.lock().unwrap()[0]["path"], "/v1beta/openai/models");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_and_channel_create_block_cloud_metadata_ssrf() {
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    // 1. /admin/channel-test rejects AWS/GCP/Alibaba metadata endpoints
+    let (status, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "openai",
+            "base_url": "http://169.254.169.254/latest/meta-data/",
+            "api_key": "sk-test",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 2. POST /admin/channels also rejects metadata URLs
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/admin/channels")
+        .header("content-type", "application/json")
+        .header("Authorization", "Bearer admin-key")
+        .body(Body::from(
+            json!({
+                "name": "evil-imds",
+                "provider_type": "openai",
+                "base_url": "http://metadata.google.internal/computeMetadata/v1",
+                "api_key": "sk-test"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_header_timeout_triggers_fallback_when_primary_hangs() {
+    // Primary accepts TCP connections and reads request bytes, then stalls forever
+    // before sending any HTTP response headers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = listener.local_addr().unwrap();
+    let stalled_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+
+    let healthy_upstream = spawn_upstream_ok().await;
+
+    let mut config = base_config();
+    config.global.timeouts.request_ms = 80;
+    config.global.timeouts.response_ms = 80;
+    config.global.retries.max_attempts = 3;
+
+    std::sync::Arc::make_mut(&mut config.teams).push(Team {
+        id: "t1".to_string(),
+        api_key: "sk-team-1".to_string(),
+        policy: TeamPolicy {
+            allowed_routers: vec!["r1".to_string()],
+            allowed_models: None,
+            rate_limit: None,
+        },
+        group: None,
+        enabled: None,
+    });
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "stalled".to_string(),
+        provider_type: ProviderType::Openai,
+        base_url: base_url(stalled_addr),
+        api_key: "sk-1".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "healthy".to_string(),
+        provider_type: ProviderType::Openai,
+        base_url: base_url(healthy_upstream),
+        api_key: "sk-2".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+    std::sync::Arc::make_mut(&mut config.routers).push(GatewayRouter {
+        name: "r1".to_string(),
+        channels: vec![],
+        strategy: "priority".to_string(),
+        metadata: None,
+        fallback_channels: vec!["healthy".to_string()],
+        rules: vec![RouterRule {
+            session_affinity: false,
+            match_spec: MatchSpec {
+                models: vec!["*".to_string()],
+            },
+            channels: vec![TargetChannel {
+                name: "stalled".to_string(),
+                weight: 1,
+            }],
+            strategy: "priority".to_string(),
+        }],
+    });
+
+    let app = build_app(build_state(config).unwrap());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("Authorization", "Bearer sk-team-1")
+        .body(Body::from(json!({"model": "gpt-4"}).to_string()))
+        .unwrap();
+
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(3), app.oneshot(req))
+        .await
+        .expect("header timeout must prevent infinite hang and fail over")
+        .unwrap();
+    stalled_task.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

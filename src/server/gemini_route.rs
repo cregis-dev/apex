@@ -6,12 +6,12 @@ use axum::http::Method;
 
 // Helpers
 
-pub(super) struct GeminiNativeRoute {
-    pub(super) routing_model: String,
-    pub(super) direct_pass: bool,
+pub(crate) struct GeminiNativeRoute {
+    pub(crate) routing_model: String,
+    pub(crate) direct_pass: bool,
 }
 
-pub(super) fn validate_gemini_native_route(
+pub(crate) fn validate_gemini_native_route(
     method: &Method,
     path: &str,
 ) -> Option<GeminiNativeRoute> {

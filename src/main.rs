@@ -1363,6 +1363,7 @@ fn init_config(path: &std::path::Path) -> anyhow::Result<()> {
             gemini_replay: crate::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
             admin_auth: Default::default(),
+            block_private_upstreams: false,
         },
         channels: std::sync::Arc::new(Vec::new()),
         routers: std::sync::Arc::new(Vec::new()),

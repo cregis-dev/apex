@@ -57,7 +57,7 @@ pub async fn team_auth(
             let source = source_opt.unwrap_or_else(|| "unknown".to_string());
             tracing::warn!(
                 "Auth Failed: Invalid Team API Key '{}' provided in {}",
-                api_key,
+                crate::utils::mask_secret(&api_key),
                 source
             );
             return Response::builder()

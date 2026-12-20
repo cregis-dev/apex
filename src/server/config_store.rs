@@ -60,6 +60,9 @@ pub(super) fn commit_config<T>(
         ));
     }
     *guard = candidate;
+    drop(guard);
+    state.selector.invalidate_cache();
+    state.refresh_compliance_processor();
     Ok(value)
 }
 
@@ -169,6 +172,56 @@ mod tests {
         assert!(
             !cfg_path.exists(),
             "must not have written config on closure error"
+        );
+    }
+
+    #[test]
+    fn commit_config_invalidates_router_selector_cache() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut config = create_test_config();
+        config.hot_reload.config_path = cfg_path.to_string_lossy().to_string();
+        let (state, _db_dir) = state_with_config(config);
+
+        // Warm the selector cache on the initial rule ("*" -> test-channel).
+        {
+            let cfg = state.config.read().unwrap();
+            let picked = state.selector.select_channel(&cfg.routers[0], "gpt-4o");
+            assert_eq!(picked.as_deref(), Some("test-channel"));
+        }
+
+        // Prepend a more specific rule routing gpt-4o -> test-channel-2.
+        // Without cache invalidation, the cached index `0` would now point to
+        // the newly inserted rule or stale index for other models.
+        commit_config(&state, |cfg| {
+            let routers = Arc::make_mut(&mut cfg.routers);
+            routers[0].rules.insert(
+                0,
+                crate::config::RouterRule {
+                    session_affinity: false,
+                    match_spec: crate::config::MatchSpec {
+                        models: vec!["claude-*".to_string()],
+                    },
+                    channels: vec![crate::config::TargetChannel {
+                        name: "test-channel-2".to_string(),
+                        weight: 1,
+                    }],
+                    strategy: "priority".to_string(),
+                },
+            );
+            Ok::<_, Response<Body>>(())
+        })
+        .unwrap();
+
+        // Now rule index 0 is `claude-*` (test-channel-2) and rule index 1 is `*` (test-channel).
+        // If the cache still held `Some(0)` for `test-router:gpt-4o`, `gpt-4o` would
+        // erroneously route to `test-channel-2`!
+        let cfg = state.config.read().unwrap();
+        let picked = state.selector.select_channel(&cfg.routers[0], "gpt-4o");
+        assert_eq!(
+            picked.as_deref(),
+            Some("test-channel"),
+            "selector cache must be invalidated on commit_config"
         );
     }
 }

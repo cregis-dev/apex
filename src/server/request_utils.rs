@@ -135,3 +135,14 @@ pub(super) fn response_timeouts_for(global: &Timeouts, channel: &Channel) -> Res
         total: Duration::from_millis(timeouts.request_ms.max(timeouts.response_ms)),
     }
 }
+
+/// Time budget to receive the HTTP status and response headers from upstream
+/// after TCP/TLS connect succeeds. Uses `max(request_ms, response_ms)` so
+/// configurations tuned for slow thinking models (where operators bumped
+/// `response_ms`) are not prematurely aborted before the first header arrives.
+/// Returns `None` when both values are `0` (disabled).
+pub(super) fn header_timeout_for(global: &Timeouts, channel: &Channel) -> Option<Duration> {
+    let timeouts = channel.timeouts.as_ref().unwrap_or(global);
+    let ms = timeouts.request_ms.max(timeouts.response_ms);
+    (ms > 0).then(|| Duration::from_millis(ms))
+}

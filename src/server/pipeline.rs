@@ -25,6 +25,11 @@ use super::gemini_route::gemini_native_resource_router_is_deterministic;
 use super::request_utils::*;
 use super::{AppState, MAX_REQUEST_BODY_BYTES};
 
+enum UpstreamExecuteError {
+    Transport(reqwest::Error),
+    HeaderTimeout(Duration),
+}
+
 /// Which router handles this request: an explicit override, else the first of
 /// the team's allowed routers that can serve the model, else — under global
 /// auth — any router that matches it.
@@ -608,7 +613,20 @@ pub(super) async fn process_request(
                 max_attempts
             );
 
-            let resp_result = state.client.execute(req_built).await;
+            let header_timeout = header_timeout_for(&config.global.timeouts, channel);
+            let resp_result = match header_timeout {
+                Some(budget) => {
+                    match tokio::time::timeout(budget, state.client.execute(req_built)).await {
+                        Ok(res) => res.map_err(UpstreamExecuteError::Transport),
+                        Err(_) => Err(UpstreamExecuteError::HeaderTimeout(budget)),
+                    }
+                }
+                None => state
+                    .client
+                    .execute(req_built)
+                    .await
+                    .map_err(UpstreamExecuteError::Transport),
+            };
 
             match resp_result {
                 Ok(resp) => {
@@ -793,22 +811,41 @@ pub(super) async fn process_request(
                         );
                     }
                 }
-                Err(e) => {
-                    let error_chain = format_error_chain(&e);
-                    tracing::error!(
-                        is_connect = e.is_connect(),
-                        is_timeout = e.is_timeout(),
-                        is_request = e.is_request(),
-                        is_body = e.is_body(),
-                        is_decode = e.is_decode(),
-                        error_chain = %error_chain,
-                        "Upstream Error: {}",
-                        e
-                    );
+                Err(err) => {
+                    match &err {
+                        UpstreamExecuteError::Transport(e) => {
+                            let error_chain = format_error_chain(e);
+                            tracing::error!(
+                                is_connect = e.is_connect(),
+                                is_timeout = e.is_timeout(),
+                                is_request = e.is_request(),
+                                is_body = e.is_body(),
+                                is_decode = e.is_decode(),
+                                error_chain = %error_chain,
+                                "Upstream Error: {}",
+                                e
+                            );
+                        }
+                        UpstreamExecuteError::HeaderTimeout(budget) => {
+                            tracing::error!(
+                                is_connect = false,
+                                is_timeout = true,
+                                timeout_ms = budget.as_millis() as u64,
+                                "Upstream Error: timed out waiting for response headers after {}ms",
+                                budget.as_millis()
+                            );
+                        }
+                    }
                     state
                         .access_audit
                         .audit(&channel.provider_type, route, false);
-                    if attempt + 1 < max_attempts {
+                    // Like a buffered body timeout, a header timeout means the upstream
+                    // accepted the request and may still be billing for generation, so do
+                    // not resend to the same channel in a tight loop — break out to let
+                    // fallback channels (if any) handle it.
+                    if matches!(err, UpstreamExecuteError::Transport(_))
+                        && attempt + 1 < max_attempts
+                    {
                         tracing::warn!(
                             "Retry Triggered: attempt {}/{} due to error",
                             attempt + 1,
@@ -818,6 +855,7 @@ pub(super) async fn process_request(
                             .await;
                         continue;
                     }
+                    break;
                 }
             }
         }
@@ -1052,10 +1090,25 @@ pub(super) async fn process_gemini_native_direct_pass(
         }
     };
 
-    let resp = match state.client.execute(req_built).await {
+    let header_timeout = header_timeout_for(&config.global.timeouts, channel);
+    let resp_result = match header_timeout {
+        Some(budget) => match tokio::time::timeout(budget, state.client.execute(req_built)).await {
+            Ok(res) => res.map_err(|err| format_error_chain(&err)),
+            Err(_) => Err(format!(
+                "timed out waiting for upstream response headers after {}ms",
+                budget.as_millis()
+            )),
+        },
+        None => state
+            .client
+            .execute(req_built)
+            .await
+            .map_err(|err| format_error_chain(&err)),
+    };
+
+    let resp = match resp_result {
         Ok(resp) => resp,
-        Err(err) => {
-            let message = format_error_chain(&err);
+        Err(message) => {
             attribution.log_failure(
                 &state.usage_logger,
                 &channel.name,
