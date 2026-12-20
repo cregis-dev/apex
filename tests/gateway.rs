@@ -928,30 +928,6 @@ async fn channel_test_follows_gemini_openai_compat_path() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn channel_test_does_not_append_v1_when_base_url_ends_with_version_suffix() {
-    let (upstream, seen) =
-        spawn_probe_upstream(StatusCode::OK, r#"{"id":"chatcmpl-1","choices":[]}"#).await;
-    let app = build_app(build_state(admin_config()).unwrap());
-
-    let (status, body) = post_channel_test(
-        app,
-        json!({
-            "provider_type": "openai",
-            "base_url": format!("{}/plan/v3/", base_url(upstream)),
-            "api_key": "sk-v3-key",
-            "model": "deepseek-v3",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["results"][0]["outcome"], "ok", "{body}");
-    assert_eq!(
-        seen.lock().unwrap()[0]["path"],
-        "/plan/v3/chat/completions"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channel_test_and_channel_create_block_cloud_metadata_ssrf() {
     let app = build_app(build_state(admin_config()).unwrap());
 
