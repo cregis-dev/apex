@@ -142,6 +142,7 @@ pub(crate) fn create_test_config() -> Config {
             gemini_replay: crate::config::GeminiReplay::default(),
             cors_allowed_origins: vec![],
             admin_auth: Default::default(),
+            block_private_upstreams: false,
         },
         data_dir: "/tmp".to_string(),
         web_dir: "target/web".to_string(),
@@ -218,6 +219,7 @@ pub(crate) fn create_test_database() -> (TempDir, Arc<Database>) {
 
 pub(crate) fn state_with_config(config: Config) -> (Arc<AppState>, TempDir) {
     let (dir, database) = create_test_database();
+    let compliance_processor = Arc::new(RwLock::new(AppState::build_compliance_processor(&config)));
     let state = Arc::new(AppState {
         config: Arc::new(RwLock::new(config)),
         metrics: Arc::new(MetricsState::new().unwrap()),
@@ -234,6 +236,7 @@ pub(crate) fn state_with_config(config: Config) -> (Arc<AppState>, TempDir) {
         database,
         web_dir: "target/web".to_string(),
         admin_auth: Default::default(),
+        compliance_processor,
     });
     (state, dir)
 }

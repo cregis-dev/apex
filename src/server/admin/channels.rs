@@ -248,6 +248,16 @@ pub(crate) async fn handle_admin_create_channel(
                 "A channel with this name already exists",
             ));
         }
+        let block_private = cfg.global.block_private_upstreams;
+        if let Err(msg) = crate::utils::validate_upstream_url(&new_channel.base_url, block_private)
+        {
+            return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+        }
+        if let Some(ref anthropic_url) = new_channel.anthropic_base_url
+            && let Err(msg) = crate::utils::validate_upstream_url(anthropic_url, block_private)
+        {
+            return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+        }
         validate_channel_pricing(cfg, new_channel.pricing.as_deref())?;
         Arc::make_mut(&mut cfg.channels).push(new_channel.clone());
         Ok(())
@@ -286,6 +296,7 @@ pub(crate) async fn handle_admin_update_channel(
     let snapshot = match commit_config(&state, |cfg| {
         // Validate the pricing rule exists before taking the mutable channel borrow.
         validate_channel_pricing(cfg, payload.pricing.as_deref())?;
+        let block_private = cfg.global.block_private_upstreams;
         let channels = Arc::make_mut(&mut cfg.channels);
         let Some(channel) = channels.iter_mut().find(|c| c.name == channel_name) else {
             return Err(error_response(StatusCode::NOT_FOUND, "Channel not found"));
@@ -302,6 +313,9 @@ pub(crate) async fn handle_admin_update_channel(
                     "base_url must not be empty",
                 ));
             }
+            if let Err(msg) = crate::utils::validate_upstream_url(&trimmed, block_private) {
+                return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+            }
             channel.base_url = trimmed;
         }
         if let Some(api_key) = payload.api_key {
@@ -314,9 +328,15 @@ pub(crate) async fn handle_admin_update_channel(
             channel.api_key = api_key;
         }
         if let Some(anthropic) = payload.anthropic_base_url {
-            channel.anthropic_base_url = anthropic
+            let normalized = anthropic
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
+            if let Some(ref anthropic_url) = normalized
+                && let Err(msg) = crate::utils::validate_upstream_url(anthropic_url, block_private)
+            {
+                return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+            }
+            channel.anthropic_base_url = normalized;
         }
         if let Some(headers) = payload.headers {
             channel.headers = headers;

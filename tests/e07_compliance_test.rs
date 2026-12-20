@@ -636,3 +636,74 @@ async fn test_router_uses_original_model_when_compliance_rewrites_body() {
     let captured = captures.lock().unwrap();
     assert!(captured[0].body.contains("\"***-4\""));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pii_blocking_on_gemini_native_route_returns_gemini_error_shape() {
+    let upstream = spawn_upstream_ok().await;
+
+    let mut config = base_config();
+    config.compliance = Some(Compliance {
+        enabled: true,
+        rules: vec![],
+    });
+
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "gemini_ch".to_string(),
+        provider_type: ProviderType::Gemini,
+        base_url: format!("{}/v1beta", base_url(upstream)),
+        api_key: "g-key".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+
+    std::sync::Arc::make_mut(&mut config.routers).push(GatewayRouter {
+        name: "gemini_router".to_string(),
+        channels: vec![],
+        strategy: "priority".to_string(),
+        metadata: None,
+        fallback_channels: vec![],
+        rules: vec![RouterRule {
+            session_affinity: false,
+            match_spec: MatchSpec {
+                models: vec!["*".to_string()],
+            },
+            channels: vec![TargetChannel {
+                name: "gemini_ch".to_string(),
+                weight: 1,
+            }],
+            strategy: "priority".to_string(),
+        }],
+    });
+
+    let state = build_state(config).expect("Failed to build state");
+    let app = build_app(state);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/gemini/v1beta/models/gemini-2.5-pro:generateContent")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "contents": [
+                    {"role": "user", "parts": [{"text": "Card: 1234-5678-9012-3456"}]}
+                ]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let (_, body_text) = response_text(resp).await;
+    let body_json: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(body_json["error"]["status"], "PERMISSION_DENIED");
+    assert!(
+        body_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("credit_card")
+    );
+}

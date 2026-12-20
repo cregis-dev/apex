@@ -223,6 +223,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         let req = Request::builder()
@@ -260,6 +261,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         let req = Request::builder()
@@ -331,6 +333,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         // Request with model "gpt-4" -> should go to ch2 (Anthropic)
@@ -385,6 +388,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
 
         // 1. Valid Request (Correct Key, Allowed Model)
@@ -466,6 +470,7 @@ mod tests {
             database,
             web_dir: "target/web".to_string(),
             admin_auth: Default::default(),
+            compliance_processor: Default::default(),
         });
         (state, dir)
     }

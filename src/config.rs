@@ -302,6 +302,15 @@ pub struct Global {
     /// Passkey (WebAuthn) settings for control-plane administrators.
     #[serde(default)]
     pub admin_auth: AdminAuth,
+    /// When `true`, reject channel `base_url` / `anthropic_base_url` values
+    /// (and `/admin/channel-test` probes) that target loopback, RFC1918
+    /// private networks, CGNAT, or IPv6 ULA addresses. Cloud instance-metadata
+    /// link-local addresses (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`,
+    /// `100.100.100.200`) are ALWAYS blocked regardless of this setting.
+    /// Defaults to `false` so local Ollama / LAN vLLM deployments work out of
+    /// the box.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_private_upstreams: bool,
 }
 
 /// WebAuthn relying-party settings for control-plane administrator login.
@@ -961,12 +970,66 @@ pub fn check_no_placeholder_credentials(config: &Config) -> anyhow::Result<()> {
 }
 
 pub fn save_config(path: &Path, config: &Config) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
     let content = serde_json::to_string_pretty(config)?;
-    fs::write(path, content)?;
-    Ok(())
+
+    // Preserve existing permissions when updating an existing regular file;
+    // default new config files to owner-only (0600 on Unix) because they carry
+    // plaintext admin, team, and provider API keys.
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> anyhow::Result<()> {
+        use std::io::Write;
+
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+
+        #[cfg(not(unix))]
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        if let Some(perms) = existing_perms {
+            let _ = file.set_permissions(perms);
+        }
+
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    write_res
 }
 
 #[cfg(test)]
@@ -1295,5 +1358,29 @@ mod tests {
         assert_eq!(plan.billing_day, 1); // defaulted
         assert!(plan.prices.is_empty());
         assert!(pricing.rule("missing").is_none());
+    }
+
+    #[test]
+    fn save_config_writes_atomically_and_restricts_new_file_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let cfg = config_with(&["sk-real-admin-7f9d3a2e1c8b4f5a"], &[]);
+
+        super::save_config(&cfg_path, &cfg).unwrap();
+        assert!(cfg_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "new config file must default to 0600");
+        }
+
+        // Ensure no temporary file was left behind in the parent directory.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 }

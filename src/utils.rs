@@ -141,6 +141,144 @@ pub fn classify_client(headers: &HeaderMap) -> ClientInfo {
     }
 }
 
+/// Known cloud instance-metadata hostnames that resolve to internal IMDS endpoints.
+const BLOCKED_METADATA_HOSTS: &[&str] = &[
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+];
+
+fn is_always_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // 0.0.0.0/8 ("this" network — routes to localhost on Linux/macOS),
+            // 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS 169.254.169.254),
+            // 100.100.100.200 (Alibaba Cloud ECS IMDS),
+            // multicast / broadcast.
+            v4.is_unspecified()
+                || octets[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_always_blocked_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            // Unspecified (::), multicast (ff00::/8), unicast link-local (fe80::/10),
+            // or AWS IPv6 IMDS (fd00:ec2::254).
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254])
+        }
+    }
+}
+
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // Loopback 127.0.0.0/8, RFC1918 (10/8, 172.16/12, 192.168/16),
+            // CGNAT 100.64.0.0/10.
+            v4.is_loopback() || v4.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            // Loopback (::1) or Unique Local Address (fc00::/7).
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn check_ip_allowed(ip: std::net::IpAddr, block_private: bool) -> Result<(), String> {
+    if is_always_blocked_ip(ip) {
+        return Err(format!(
+            "upstream IP '{ip}' is blocked (link-local, metadata, or unspecified address)"
+        ));
+    }
+    if block_private && is_private_or_loopback_ip(ip) {
+        return Err(format!(
+            "upstream IP '{ip}' is a loopback or private network address (blocked by global.block_private_upstreams)"
+        ));
+    }
+    Ok(())
+}
+
+/// Static URL validation for channel `base_url` / `anthropic_base_url` (and
+/// `/admin/channel-test`). Enforces `http`/`https`, rejects known cloud
+/// metadata hostnames and link-local/metadata IP literals unconditionally, and
+/// rejects loopback/RFC1918 private hosts when `block_private` is enabled.
+pub fn validate_upstream_url(raw: &str, block_private: bool) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "upstream URL must use http or https (got '{}')",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err("upstream URL must include a host".to_string());
+    };
+
+    match host {
+        url::Host::Ipv4(v4) => check_ip_allowed(std::net::IpAddr::V4(v4), block_private)?,
+        url::Host::Ipv6(v6) => check_ip_allowed(std::net::IpAddr::V6(v6), block_private)?,
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if BLOCKED_METADATA_HOSTS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "upstream host '{domain}' is a blocked cloud metadata endpoint"
+                ));
+            }
+            // Some URL parsers or DNS wildcards encode IPv4 in domain form; check if parseable.
+            if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+                check_ip_allowed(ip, block_private)?;
+            }
+            if block_private
+                && (lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal"))
+            {
+                return Err(format!(
+                    "upstream host '{domain}' is a local/private hostname (blocked by global.block_private_upstreams)"
+                ));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Async pre-connect guard for `/admin/channel-test` and upstream calls:
+/// validates the URL syntax/scheme/host and resolves DNS hostnames to ensure a
+/// public domain does not resolve (DNS rebinding / nip.io) to `169.254.169.254`
+/// or a disallowed private IP.
+pub async fn verify_upstream_target(url: &url::Url, block_private: bool) -> Result<(), String> {
+    validate_upstream_url(url.as_str(), block_private)?;
+
+    if let Some(url::Host::Domain(domain)) = url.host() {
+        let port = url.port_or_known_default().unwrap_or(80);
+        if let Ok(addrs) = tokio::net::lookup_host((domain, port)).await {
+            for addr in addrs {
+                check_ip_allowed(addr.ip(), block_private)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +338,57 @@ mod tests {
             mask_secret("sk-apex-0f45bc06fa770eb934e894f7b036ab0c"),
             "sk-…ab0c"
         );
+    }
+
+    #[test]
+    fn test_validate_upstream_url_option_a_ssrf_rules() {
+        // Cloud metadata & link-local are ALWAYS blocked, even with block_private=false.
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fe80::1]:8080/v1",
+            "http://[fd00:ec2::254]/latest",
+            "http://0.0.0.0:11434/v1",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+        ] {
+            assert!(
+                validate_upstream_url(bad, false).is_err(),
+                "must always block {bad}"
+            );
+        }
+
+        // Local Ollama & private LAN vLLM are allowed by default (block_private=false).
+        for local in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://192.168.1.50:8000/v1",
+            "http://10.0.2.15:8000/v1",
+            "https://api.openai.com/v1",
+        ] {
+            assert!(
+                validate_upstream_url(local, false).is_ok(),
+                "must allow {local} by default"
+            );
+        }
+
+        // When global.block_private_upstreams = true, private & loopback are rejected,
+        // while public HTTPS endpoints remain allowed.
+        for private in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://192.168.1.50:8000/v1",
+            "http://10.0.2.15:8000/v1",
+            "http://172.16.5.4:8000/v1",
+            "http://100.64.0.1:8000/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            assert!(
+                validate_upstream_url(private, true).is_err(),
+                "must block {private} when block_private=true"
+            );
+        }
+        assert!(validate_upstream_url("https://api.openai.com/v1", true).is_ok());
     }
 }

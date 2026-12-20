@@ -45,7 +45,7 @@ pub(super) fn gemini_native_error_response(
         .unwrap()
 }
 
-pub(super) fn protocol_error_response(
+pub(crate) fn protocol_error_response(
     route: RouteKind,
     status: StatusCode,
     message: &str,

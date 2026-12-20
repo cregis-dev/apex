@@ -44,7 +44,8 @@ use cp::{
     handle_cp_provider_templates,
 };
 use dashboard::{dashboard_analytics_api_handler, dashboard_records_api_handler};
-pub(crate) use errors::error_response;
+pub(crate) use errors::protocol_error_response;
+pub(crate) use gemini_route::validate_gemini_native_route;
 use proxy::{handle_anthropic, handle_gemini_native, handle_models, handle_openai};
 
 use crate::config::Config;
@@ -94,6 +95,34 @@ pub struct AppState {
     pub web_dir: String,
     /// In-flight passkey ceremonies for control-plane administrators.
     pub(crate) admin_auth: Arc<AdminAuthState>,
+    /// Pre-compiled PII compliance regex processor (`None` when compliance is
+    /// absent or disabled), refreshed on config commit and hot-reload so the
+    /// request path never recompiles regexes per request.
+    pub(crate) compliance_processor: Arc<RwLock<Option<Arc<crate::compliance::PiiProcessor>>>>,
+}
+
+impl AppState {
+    pub(crate) fn build_compliance_processor(
+        config: &Config,
+    ) -> Option<Arc<crate::compliance::PiiProcessor>> {
+        config
+            .compliance
+            .as_ref()
+            .filter(|c| c.enabled)
+            .map(|c| Arc::new(crate::compliance::PiiProcessor::new(&Some(c.clone()))))
+    }
+
+    pub(crate) fn compliance_processor(&self) -> Option<Arc<crate::compliance::PiiProcessor>> {
+        self.compliance_processor.read().unwrap().clone()
+    }
+
+    pub(crate) fn refresh_compliance_processor(&self) {
+        let next = {
+            let cfg = self.config.read().unwrap();
+            Self::build_compliance_processor(&cfg)
+        };
+        *self.compliance_processor.write().unwrap() = next;
+    }
 }
 
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
@@ -292,8 +321,9 @@ async fn watch_config(path: PathBuf, state: Arc<AppState>) -> notify::Result<()>
                     config_guard.hot_reload.config_path = path.to_string_lossy().to_string();
                 }
 
-                // Invalidate router cache
+                // Invalidate router cache and recompile PII rules if compliance changed
                 state.selector.invalidate_cache();
+                state.refresh_compliance_processor();
 
                 info!("Config reloaded successfully");
             }
@@ -311,8 +341,11 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, anyhow::Error> {
     if config.global.timeouts.connect_ms > 0 {
         builder = builder.connect_timeout(Duration::from_millis(config.global.timeouts.connect_ms));
     }
-    // Default pool settings
+    // Disable automatic HTTP redirect following so an upstream (or probe target)
+    // cannot 302-redirect the gateway to a cloud metadata / internal endpoint or
+    // trick reqwest into leaking provider credentials across origins.
     builder = builder
+        .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true);
 
@@ -328,6 +361,7 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, anyhow::Error> {
     );
     let usage_logger = Arc::new(UsageLogger::new(database.clone()));
     let web_dir = config.web_dir.clone();
+    let compliance_processor = Arc::new(RwLock::new(AppState::build_compliance_processor(&config)));
     let config_arc = Arc::new(RwLock::new(config));
 
     Ok(Arc::new(AppState {
@@ -347,6 +381,7 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, anyhow::Error> {
         database,
         web_dir,
         admin_auth: Default::default(),
+        compliance_processor,
     }))
 }
 
@@ -388,6 +423,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/gemini/*path", get(handle_gemini_native))
         .route("/gemini/*path", post(handle_gemini_native))
         .route("/gemini/*path", delete(handle_gemini_native))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            compliance_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             team_policy,
