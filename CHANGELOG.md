@@ -11,6 +11,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.14.1] - 2026-12-21
+
+Hardens upstream SSRF defenses, response-header timeouts, and config persistence,
+and fixes upstream URL joining for OpenAI-compatible endpoints using non-`v1`
+version paths.
+
+### Added
+- Optional `global.block_private_upstreams` setting (defaults to `false` so local
+  Ollama and LAN vLLM upstreams continue working out of the box) to reject
+  loopback, RFC 1918 private, CGNAT, and `.localhost` / `.local` upstream targets
+  when enabled (#77).
+
+### Fixed
+- **Versioned OpenAI `base_url` path joining.** OpenAI-compatible channels whose
+  `base_url` already ends with an API version segment such as `/plan/v3/`,
+  `/api/v3`, `/v2`, `/api/coding/paas/v4`, or `/v1beta` no longer get an extra
+  `/v1` appended on live proxy requests or `POST /admin/channel-test` probes
+  (#78). Base URLs without a version suffix and Anthropic / Gemini native routes
+  keep their existing path behavior.
+- **Upstream response-header (TTFB) timeout.** Outbound upstream requests now
+  enforce a header deadline (`max(request_ms, response_ms)`) so connections that
+  accept TCP and stall before sending HTTP headers fail over to fallback
+  channels instead of hanging indefinitely (#77).
+- **Immediate router cache invalidation.** Admin configuration mutations via
+  `commit_config` immediately invalidate `RouterSelector`'s rule cache instead of
+  waiting for hot-reload watcher debounce or cache expiry (#77).
+- **Atomic config persistence & cached PII matchers.** `save_config` now writes a
+  sibling temporary file (`0600` permissions for new files on Unix, preserving
+  existing file permissions on updates), flushes to disk, and atomically renames
+  into place; PII compliance regexes are pre-compiled and cached in `AppState`
+  across requests (#77).
+
+### Security
+- **Upstream SSRF hardening.** Channel creation/updates and
+  `POST /admin/channel-test` probes (including pre-connect DNS resolution checks)
+  unconditionally block cloud instance-metadata, link-local, unspecified, and
+  non-`http(s)` targets (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`,
+  `fd00:ec2::254`, `0.0.0.0/8`, `metadata.google.internal`), and disable
+  automatic HTTP redirect following on the shared upstream client to prevent
+  redirect-based SSRF and cross-origin `Authorization` header leakage (#77).
+- **Auth log secret redaction & Gemini native compliance.** Invalid team API keys
+  are masked before being logged or streamed over `/api/cp/logs/stream`, and
+  `compliance_middleware` now covers `/gemini/*` native inference routes with
+  Gemini-shaped error responses while leaving streaming `direct_pass` upload
+  bodies unbuffered (#77).
+
 ## [0.14.0] - 2026-12-17
 
 Channels can now be tested straight from the control plane before saving, and
