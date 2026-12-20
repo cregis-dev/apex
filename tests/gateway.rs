@@ -1054,3 +1054,103 @@ async fn upstream_header_timeout_triggers_fallback_when_primary_hangs() {
     stalled_task.abort();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_does_not_append_v1_when_base_url_ends_with_version_suffix() {
+    let (upstream, seen) = spawn_probe_upstream(
+        StatusCode::OK,
+        r#"{"id":"chatcmpl-1","choices":[],"data":[{"id":"deepseek-v3"}]}"#,
+    )
+    .await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    // 1. Without model: GET /models probe
+    let (status, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "openai",
+            "base_url": format!("{}/plan/v3/", base_url(upstream)),
+            "api_key": "sk-v3-key",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["outcome"], "ok", "{body}");
+
+    // 2. With model: POST /chat/completions probe
+    let (status, body) = post_channel_test(
+        app,
+        json!({
+            "provider_type": "openai",
+            "base_url": format!("{}/plan/v3/", base_url(upstream)),
+            "api_key": "sk-v3-key",
+            "model": "deepseek-v3",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["outcome"], "ok", "{body}");
+
+    {
+        let guard = seen.lock().unwrap();
+        assert_eq!(guard[0]["path"], "/plan/v3/models");
+        assert_eq!(guard[1]["path"], "/plan/v3/chat/completions");
+    }
+
+    // 3. Data-plane POST /v1/chat/completions proxy request against /plan/v3/ channel
+    let mut proxy_cfg = base_config();
+    std::sync::Arc::make_mut(&mut proxy_cfg.teams).push(Team {
+        id: "t-v3".to_string(),
+        api_key: "sk-team-v3".to_string(),
+        policy: TeamPolicy {
+            allowed_routers: vec!["r-v3".to_string()],
+            allowed_models: None,
+            rate_limit: None,
+        },
+        group: None,
+        enabled: None,
+    });
+    std::sync::Arc::make_mut(&mut proxy_cfg.channels).push(Channel {
+        name: "ch-v3".to_string(),
+        provider_type: ProviderType::Openai,
+        base_url: format!("{}/plan/v3/", base_url(upstream)),
+        api_key: "sk-v3-key".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: None,
+        timeouts: None,
+        pricing: None,
+    });
+    std::sync::Arc::make_mut(&mut proxy_cfg.routers).push(GatewayRouter {
+        name: "r-v3".to_string(),
+        channels: vec![],
+        strategy: "priority".to_string(),
+        metadata: None,
+        fallback_channels: vec![],
+        rules: vec![RouterRule {
+            session_affinity: false,
+            match_spec: MatchSpec {
+                models: vec!["*".to_string()],
+            },
+            channels: vec![TargetChannel {
+                name: "ch-v3".to_string(),
+                weight: 1,
+            }],
+            strategy: "priority".to_string(),
+        }],
+    });
+    let proxy_app = build_app(build_state(proxy_cfg).unwrap());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("Authorization", "Bearer sk-team-v3")
+        .body(Body::from(
+            json!({"model": "deepseek-v3", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = proxy_app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(seen.lock().unwrap()[2]["path"], "/plan/v3/chat/completions");
+}

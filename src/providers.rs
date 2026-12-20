@@ -206,7 +206,7 @@ pub fn prepare_request(
     let normalized_path = path.trim_start_matches('/').to_string();
     let mapped_path = adapter.map_path(route, base_url, &normalized_path);
     let mapped_query = adapter.map_query(route, query);
-    let url = build_url(base_url, &mapped_path, mapped_query.as_deref())?;
+    let url = build_url_for_route(route, base_url, &mapped_path, mapped_query.as_deref())?;
     let body = adapter.transform_body(route, body, &channel.model_map);
     let mut headers = build_headers(headers, channel);
     adapter.apply_auth_headers(route, &mut headers, &channel.api_key, base_url);
@@ -228,7 +228,7 @@ pub fn prepare_gemini_native_request(
         .unwrap_or_else(|| path.trim_start_matches('/'));
     let mapped_path = map_gemini_native_model_path(normalized_path, &channel.model_map);
     let target_base = gemini_native_target_base(&native_base, &mapped_path);
-    let url = build_url(&target_base, &mapped_path, query)?;
+    let url = build_url_for_route(RouteKind::GeminiNative, &target_base, &mapped_path, query)?;
     let mut headers = build_headers(headers, channel);
     apply_bearer_auth(&mut headers, &channel.api_key, "x-goog-api-key");
 
@@ -399,25 +399,83 @@ fn map_gemini_native_model_path(path: &str, model_map: &Option<HashMap<String, S
     format!("v1beta/models/{mapped}{suffix}")
 }
 
-fn build_url(base: &str, path: &str, query: Option<&str>) -> anyhow::Result<Url> {
-    let base = if base.ends_with('/') {
-        base.to_string()
-    } else {
-        format!("{}/", base)
+fn is_api_version_segment(segment: &str) -> bool {
+    let Some(rest) = segment
+        .strip_prefix('v')
+        .or_else(|| segment.strip_prefix('V'))
+    else {
+        return false;
     };
-    let mut url = Url::parse(&base)?;
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return false;
+    }
+    let tail = &rest[digit_len..];
+    if tail.is_empty() {
+        return true;
+    }
+    if let Some(minor) = tail.strip_prefix('.') {
+        return !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit());
+    }
+    let tail_lower = tail
+        .strip_prefix(['-', '_'])
+        .unwrap_or(tail)
+        .to_ascii_lowercase();
+    for tag in ["alpha", "beta", "rc"] {
+        if let Some(num) = tail_lower.strip_prefix(tag) {
+            return num.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
 
-    // Deduplicate 'v1' if base ends with it and path starts with it
-    let base_trimmed = base.trim_end_matches('/');
-    let path = if base_trimmed.ends_with("/v1") && path.starts_with("v1/") {
+fn base_url_has_version_suffix(url: &Url) -> bool {
+    let trimmed_path = url.path().trim_end_matches('/');
+    let last_segment = trimmed_path.rsplit('/').next().unwrap_or("");
+    is_api_version_segment(last_segment)
+}
+
+#[cfg(test)]
+fn build_url(base: &str, path: &str, query: Option<&str>) -> anyhow::Result<Url> {
+    build_url_for_route(RouteKind::Openai, base, path, query)
+}
+
+fn build_url_for_route(
+    route: RouteKind,
+    base: &str,
+    path: &str,
+    query: Option<&str>,
+) -> anyhow::Result<Url> {
+    let mut url = Url::parse(base)?;
+    let has_version_suffix = base_url_has_version_suffix(&url);
+    let base_trimmed_path = url.path().trim_end_matches('/').to_string();
+    url.set_path(&format!("{base_trimmed_path}/"));
+
+    let path = if path.contains("://") {
+        path
+    } else {
+        path.trim_start_matches('/')
+    };
+
+    // For OpenAI protocol, if base_url already ends with any API version segment
+    // (e.g. /v1, /v2, /plan/v3/, /api/paas/v4, /v1beta), do not append another /v1.
+    // For other protocols, deduplicate exact /v1 or /v1beta prefixes.
+    let path = if matches!(route, RouteKind::Openai) && has_version_suffix {
+        path.strip_prefix("v1/").unwrap_or(path)
+    } else if base_trimmed_path.ends_with("/v1") && path.starts_with("v1/") {
         &path[3..]
-    } else if base_trimmed.ends_with("/v1beta") && path.starts_with("v1beta/") {
+    } else if base_trimmed_path.ends_with("/v1beta") && path.starts_with("v1beta/") {
         &path[7..]
     } else {
         path
     };
+    let path = if path.contains("://") {
+        path
+    } else {
+        path.trim_start_matches('/')
+    };
 
-    if path != "/" {
+    if !path.is_empty() {
         url = url.join(path)?;
     }
     if let Some(query) = query {
@@ -1974,7 +2032,7 @@ mod tests {
 
         assert_eq!(
             prepared.url.as_str(),
-            "https://api.z.ai/api/coding/paas/v4/v1/chat/completions"
+            "https://api.z.ai/api/coding/paas/v4/chat/completions"
         );
         assert_eq!(prepared.headers.get("authorization").unwrap(), "Bearer key");
         assert!(prepared.headers.get("x-api-key").is_none());
@@ -2171,9 +2229,153 @@ mod tests {
     }
 
     #[test]
+    fn openai_route_strips_v1_when_base_url_ends_with_other_version() {
+        let registry = ProviderRegistry::new();
+        let headers = HeaderMap::new();
+
+        for base_url in [
+            "https://tokenhub-intl.tencentcloudmaas.com/plan/v3/",
+            "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
+            "https://qianfan.baidubce.com/v2",
+            "https://ark.cn-beijing.volces.com/api/v3/",
+            "https://api.example.com/V2/",
+            "https://api.example.com/api/v1beta/",
+        ] {
+            let channel = Channel {
+                name: "c".to_string(),
+                provider_type: ProviderType::Openai,
+                base_url: base_url.to_string(),
+                api_key: "key".to_string(),
+                anthropic_base_url: None,
+                headers: None,
+                model_map: None,
+                timeouts: None,
+                pricing: None,
+            };
+
+            let expected_base = base_url.trim_end_matches('/');
+            for (in_path, expected_suffix) in [
+                ("/v1/chat/completions", "chat/completions"),
+                ("/v1/models", "models"),
+                ("/v1/embeddings", "embeddings"),
+                ("/v1/completions", "completions"),
+                ("/v1/responses", "responses"),
+                ("/chat/completions", "chat/completions"),
+            ] {
+                let prepared = prepare_request(
+                    &registry,
+                    &channel,
+                    RouteKind::Openai,
+                    &channel.base_url,
+                    in_path,
+                    None,
+                    &headers,
+                    &Bytes::from("{}"),
+                )
+                .unwrap();
+                assert_eq!(
+                    prepared.url.as_str(),
+                    format!("{expected_base}/{expected_suffix}"),
+                    "base_url={base_url} in_path={in_path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openai_route_keeps_v1_for_non_version_base_url_segments() {
+        let registry = ProviderRegistry::new();
+        let headers = HeaderMap::new();
+
+        for base_url in [
+            "https://api.deepseek.com",
+            "https://gateway.example.com/openai",
+            "https://gateway.example.com/tenants/v8f9a2b1c",
+            "https://gateway.example.com/version1",
+        ] {
+            let channel = Channel {
+                name: "c".to_string(),
+                provider_type: ProviderType::Openai,
+                base_url: base_url.to_string(),
+                api_key: "key".to_string(),
+                anthropic_base_url: None,
+                headers: None,
+                model_map: None,
+                timeouts: None,
+                pricing: None,
+            };
+            let prepared = prepare_request(
+                &registry,
+                &channel,
+                RouteKind::Openai,
+                &channel.base_url,
+                "/v1/chat/completions",
+                None,
+                &headers,
+                &Bytes::from("{}"),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.url.as_str(),
+                format!("{}/v1/chat/completions", base_url.trim_end_matches('/')),
+                "base_url={base_url}"
+            );
+        }
+    }
+
+    #[test]
     fn build_url_adds_query() {
         let url = build_url("https://example.com", "/v1/models", Some("a=b")).unwrap();
         assert_eq!(url.as_str(), "https://example.com/v1/models?a=b");
+
+        let url = build_url(
+            "https://tokenhub-intl.tencentcloudmaas.com/plan/v3/",
+            "/v1/models",
+            Some("a=b"),
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://tokenhub-intl.tencentcloudmaas.com/plan/v3/models?a=b"
+        );
+    }
+
+    #[test]
+    fn api_version_segment_classifier_covers_boundaries_and_anthropic_protocol_scope() {
+        for valid in [
+            "v1", "v2", "v3", "v4", "v10", "V3", "v1.0", "v2.1", "v1alpha", "v1alpha1", "v1beta",
+            "v1-beta2", "v2_rc1",
+        ] {
+            assert!(is_api_version_segment(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "v",
+            "V",
+            "v1.",
+            "v1.2.3",
+            "v1-beta-2",
+            "v1betaX",
+            "v8f9a2b1c",
+            "version1",
+            "openai",
+            "anthropic",
+        ] {
+            assert!(
+                !is_api_version_segment(invalid),
+                "expected invalid: {invalid}"
+            );
+        }
+
+        // Anthropic native protocol only deduplicates /v1, keeping /v1/messages under non-v1 prefixes.
+        let url = build_url_for_route(
+            RouteKind::Anthropic,
+            "https://proxy.example.com/v2",
+            "v1/messages",
+            None,
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://proxy.example.com/v2/v1/messages");
     }
 
     #[test]
