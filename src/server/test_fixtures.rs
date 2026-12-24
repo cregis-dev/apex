@@ -83,6 +83,7 @@ pub(crate) fn priced_channel(name: &str, rule: &str) -> Channel {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: Some(rule.to_string()),
     }
@@ -172,6 +173,7 @@ pub(crate) fn create_test_config() -> Config {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             },
@@ -183,6 +185,7 @@ pub(crate) fn create_test_config() -> Config {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             },

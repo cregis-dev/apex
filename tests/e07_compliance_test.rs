@@ -41,6 +41,7 @@ async fn test_pii_masking_email() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -119,6 +120,7 @@ async fn test_pii_blocking_credit_card() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -201,6 +203,7 @@ async fn test_pii_disabled() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -273,6 +276,7 @@ async fn test_pii_absent_noop() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -355,6 +359,7 @@ async fn test_pii_multiple_detections() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -429,6 +434,7 @@ async fn test_pii_custom_rule() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -506,6 +512,7 @@ async fn test_pii_masking_anthropic_route() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -589,6 +596,7 @@ async fn test_router_uses_original_model_when_compliance_rewrites_body() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -655,6 +663,7 @@ async fn test_pii_blocking_on_gemini_native_route_returns_gemini_error_shape() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -726,6 +735,7 @@ async fn test_percent_encoded_gemini_native_paths_cannot_bypass_pii_blocking() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });

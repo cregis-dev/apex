@@ -44,10 +44,15 @@ const MAX_DETAIL_CHARS: usize = 300;
 const MAX_RAW_CHARS: usize = 8000;
 /// Most bytes read from an upstream response; the rest is dropped unread.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Most bytes read from an upstream `/models` response in `POST /admin/channel-models`
+/// (providers like OpenRouter return verbose metadata that can exceed 1 MiB).
+const MAX_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on response headers kept in the debug section.
 const MAX_HEADERS: usize = 40;
 /// Cap on model ids returned from a `/models` probe (used for suggestions).
 const MAX_MODELS: usize = 200;
+/// Cap on model ids returned from `POST /admin/channel-models`.
+const MAX_FETCHED_MODELS: usize = 2000;
 
 #[derive(serde::Deserialize)]
 struct ChannelTestRequest {
@@ -191,6 +196,10 @@ pub(crate) async fn handle_admin_channel_test(
         return error_response(StatusCode::BAD_REQUEST, &msg);
     }
 
+    let targets = [Some(base_url.as_str()), anthropic_base_url.as_deref()];
+    let known_target_check = stored
+        .as_ref()
+        .map(|ch| targets_match_known_origins(ch, &targets));
     let form_key = payload.api_key.filter(|k| !k.trim().is_empty());
     let uses_stored_key = form_key.is_none();
     let api_key = match (form_key, &stored) {
@@ -199,20 +208,8 @@ pub(crate) async fn handle_admin_channel_test(
             // The stored secret may only go where it already goes: otherwise
             // anyone with admin access could point a probe at their own host
             // and harvest the saved key (the list API deliberately masks it).
-            let known = known_origins(ch);
-            let targets = [Some(base_url.as_str()), anthropic_base_url.as_deref()];
-            if let Some(new_host) = targets
-                .into_iter()
-                .flatten()
-                .filter_map(origin_of)
-                .find(|o| !known.contains(o))
-            {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!(
-                        "{new_host} is not one of this channel's saved hosts; enter the API key to test against a new host"
-                    ),
-                );
+            if let Some(Err(msg)) = &known_target_check {
+                return error_response(StatusCode::BAD_REQUEST, msg);
             }
             ch.api_key.clone()
         }
@@ -222,6 +219,12 @@ pub(crate) async fn handle_admin_channel_test(
                 "api_key is required to test a channel that has not been saved",
             );
         }
+    };
+    // Stored custom headers can carry secondary credentials (see `secrets_of`),
+    // so only attach them when every target URL matches the channel's saved origins.
+    let headers = match (&stored, &known_target_check) {
+        (Some(ch), Some(Ok(()))) => ch.headers.clone(),
+        _ => None,
     };
 
     let model = payload
@@ -238,8 +241,9 @@ pub(crate) async fn handle_admin_channel_test(
         base_url,
         api_key,
         anthropic_base_url,
-        headers: stored.as_ref().and_then(|c| c.headers.clone()),
+        headers,
         model_map: payload.model_map.filter(|m| !m.is_empty()),
+        models: None,
         timeouts: None,
         pricing: None,
     };
@@ -297,12 +301,187 @@ pub(crate) async fn handle_admin_channel_test(
         .unwrap()
 }
 
+#[derive(serde::Deserialize)]
+struct ChannelModelsRequest {
+    /// Existing channel whose stored key/headers fill in omitted fields.
+    #[serde(default)]
+    name: Option<String>,
+    provider_type: ProviderType,
+    base_url: String,
+    /// Omit / empty to use the stored key of `name`.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct ChannelModelsResponse {
+    ok: bool,
+    models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+/// `POST /admin/channel-models`: fetch available model IDs from the channel's
+/// upstream `base_url` `/models` endpoint (if supported). Works for both
+/// unsaved form values and existing channels (reusing stored credentials only
+/// for saved origins).
+pub(crate) async fn handle_admin_channel_models(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    let principal = match authenticate_admin(&state, &parts.headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+    };
+    let payload: ChannelModelsRequest = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {err}"));
+        }
+    };
+
+    let base_url = payload.base_url.trim().to_string();
+    if base_url.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "base_url must not be empty");
+    }
+
+    let block_private = state.config.read().unwrap().global.block_private_upstreams;
+    if let Err(msg) = crate::utils::validate_upstream_url(&base_url, block_private) {
+        return error_response(StatusCode::BAD_REQUEST, &msg);
+    }
+
+    let stored = payload.name.as_deref().and_then(|name| {
+        let config = state.config.read().unwrap();
+        config.channels.iter().find(|c| c.name == name).cloned()
+    });
+    if payload.name.is_some() && stored.is_none() {
+        return error_response(StatusCode::NOT_FOUND, "Channel not found");
+    }
+
+    let targets = [Some(base_url.as_str())];
+    let known_target_check = stored
+        .as_ref()
+        .map(|ch| targets_match_known_origins(ch, &targets));
+    let form_key = payload.api_key.filter(|k| !k.trim().is_empty());
+    let uses_stored_key = form_key.is_none();
+    let api_key = match (form_key, &stored) {
+        (Some(key), _) => key,
+        (None, Some(ch)) => {
+            if let Some(Err(msg)) = &known_target_check {
+                return error_response(StatusCode::BAD_REQUEST, msg);
+            }
+            ch.api_key.clone()
+        }
+        (None, None) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "api_key is required to fetch models for an unsaved channel",
+            );
+        }
+    };
+    let headers = match (&stored, &known_target_check) {
+        (Some(ch), Some(Ok(()))) => ch.headers.clone(),
+        _ => None,
+    };
+
+    let channel = Channel {
+        name: payload
+            .name
+            .clone()
+            .unwrap_or_else(|| "(channel models)".to_string()),
+        provider_type: payload.provider_type,
+        base_url,
+        api_key,
+        anthropic_base_url: None,
+        headers,
+        model_map: None,
+        models: None,
+        timeouts: None,
+        pricing: None,
+    };
+
+    let who = match &principal {
+        AdminPrincipal::Session(user) => user.email.clone(),
+        AdminPrincipal::ApiKey => "admin key".to_string(),
+        AdminPrincipal::Open => "open mode".to_string(),
+    };
+    tracing::info!(
+        "Channel models fetch by {}: channel={} stored_key={} base_url={}",
+        who,
+        channel.name,
+        uses_stored_key,
+        display_url_str(&channel.base_url),
+    );
+
+    let secrets = secrets_of(&channel);
+    let result = probe_with_limit(
+        &state,
+        &channel,
+        &secrets,
+        RouteKind::Openai,
+        None,
+        MAX_FETCHED_MODELS,
+        MAX_MODELS_BODY_BYTES,
+    )
+    .await;
+
+    let resp = ChannelModelsResponse {
+        ok: result.outcome == Outcome::Ok,
+        models: result.models,
+        status: result.status,
+        latency_ms: result.latency_ms,
+        url: result.url,
+        message: result.message,
+        detail: result.detail,
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_string(&resp).unwrap()))
+        .unwrap()
+}
+
 async fn probe(
     state: &AppState,
     channel: &Channel,
     secrets: &[String],
     route: RouteKind,
     model: Option<&str>,
+) -> ProbeResult {
+    probe_with_limit(
+        state,
+        channel,
+        secrets,
+        route,
+        model,
+        MAX_MODELS,
+        MAX_BODY_BYTES,
+    )
+    .await
+}
+
+async fn probe_with_limit(
+    state: &AppState,
+    channel: &Channel,
+    secrets: &[String],
+    route: RouteKind,
+    model: Option<&str>,
+    max_models: usize,
+    max_body_bytes: usize,
 ) -> ProbeResult {
     let protocol = match route {
         RouteKind::Anthropic => "anthropic",
@@ -438,7 +617,7 @@ async fn probe(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
-    // Read at most MAX_BODY_BYTES: a base URL pointing at a large file or an
+    // Read at most `max_body_bytes`: a base URL pointing at a large file or an
     // endless stream must not pin memory for the whole probe timeout.
     let mut resp = resp;
     let mut buf: Vec<u8> = Vec::new();
@@ -446,7 +625,7 @@ async fn probe(
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
-                let room = MAX_BODY_BYTES - buf.len();
+                let room = max_body_bytes - buf.len();
                 if chunk.len() > room {
                     buf.extend_from_slice(&chunk[..room]);
                     truncated = true;
@@ -472,13 +651,15 @@ async fn probe(
         debug.response_body = Some(raw_text(&bytes, secrets));
     }
 
-    let (outcome, message, models) = classify(
+    let (outcome, message, models) = classify_with_limit(
         status,
         kind,
         model.is_some(),
         is_json_type,
         truncated,
         parsed.as_ref(),
+        max_models,
+        max_body_bytes,
     );
     // Upstream text can end up in the message (embedded 200-body errors).
     let message = redact(&message, secrets);
@@ -548,6 +729,24 @@ fn known_origins(channel: &Channel) -> Vec<String> {
     .collect()
 }
 
+/// Fail-closed check that every target URL resolves to an origin already
+/// configured on `channel`. Prevents stored keys or custom headers from being
+/// forwarded to an arbitrary host.
+fn targets_match_known_origins(channel: &Channel, targets: &[Option<&str>]) -> Result<(), String> {
+    let known = known_origins(channel);
+    for target in targets.iter().flatten() {
+        let Some(origin) = origin_of(target) else {
+            return Err("Invalid target URL; enter the API key to test against a new host".into());
+        };
+        if !known.contains(&origin) {
+            return Err(format!(
+                "{origin} is not one of this channel's saved hosts; enter the API key to test against a new host"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn origin_of(url: &str) -> Option<String> {
     url::Url::parse(url.trim())
         .ok()
@@ -582,6 +781,7 @@ fn display_url_str(url: &str) -> String {
 }
 
 /// Turn an upstream reply into a verdict an admin can act on.
+#[cfg(test)]
 fn classify(
     status: StatusCode,
     kind: &str,
@@ -590,13 +790,36 @@ fn classify(
     truncated: bool,
     body: Option<&Value>,
 ) -> (Outcome, String, Vec<String>) {
+    classify_with_limit(
+        status,
+        kind,
+        has_model,
+        is_json_type,
+        truncated,
+        body,
+        MAX_MODELS,
+        MAX_BODY_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_with_limit(
+    status: StatusCode,
+    kind: &str,
+    has_model: bool,
+    is_json_type: bool,
+    truncated: bool,
+    body: Option<&Value>,
+    max_models: usize,
+    max_body_bytes: usize,
+) -> (Outcome, String, Vec<String>) {
     let code = status.as_u16();
     if status.is_success() && truncated {
         return (
             Outcome::Ok,
             format!(
                 "Connected — HTTP {code}; the response was larger than {} MiB, so it was not inspected.",
-                MAX_BODY_BYTES / (1024 * 1024)
+                max_body_bytes / (1024 * 1024)
             ),
             Vec::new(),
         );
@@ -625,23 +848,7 @@ fn classify(
             );
         }
         if kind == "models" {
-            let models = body
-                .get("data")
-                .or_else(|| body.get("models"))
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|m| {
-                            m.get("id")
-                                .or_else(|| m.get("name"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .take(MAX_MODELS)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let models = extract_model_ids(body, max_models);
             let message = if models.is_empty() {
                 "Connected — endpoint and API key work.".to_string()
             } else {
@@ -696,6 +903,42 @@ fn classify(
         _ => (Outcome::Error, format!("Unexpected HTTP {code}.")),
     };
     (outcome, message, Vec::new())
+}
+
+/// Extract deduplicated model IDs from an upstream `/models` JSON payload.
+/// Supports OpenAI (`{ "data": [{ "id": ... }] }`), Ollama/Gemini
+/// (`{ "models": [{ "name": ... }] }`), and bare JSON arrays.
+fn extract_model_ids(body: &Value, max_models: usize) -> Vec<String> {
+    let items = body
+        .get("data")
+        .or_else(|| body.get("models"))
+        .and_then(Value::as_array)
+        .or_else(|| body.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let id = item
+            .as_str()
+            .or_else(|| {
+                item.get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = id
+            && seen.insert(id.to_string())
+        {
+            out.push(id.to_string());
+            if out.len() >= max_models {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Error carried inside an otherwise-successful JSON body.
@@ -857,6 +1100,7 @@ mod tests {
             anthropic_base_url: None,
             headers: Some(HashMap::from([("x-org".into(), "org-secret-123".into())])),
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -866,5 +1110,160 @@ mod tests {
             display_url_str(&channel.base_url),
             "https://api.example.com/v1"
         );
+    }
+
+    #[test]
+    fn extract_model_ids_handles_openai_ollama_bare_array_and_dedupes() {
+        let openai = json!({"data": [{"id": "gpt-4o"}, {"id": "gpt-4o"}, {"id": " o3-mini "}]});
+        assert_eq!(extract_model_ids(&openai, 10), vec!["gpt-4o", "o3-mini"]);
+
+        let ollama = json!({"models": [{"name": "llama3.2"}, {"name": "qwen2.5"}]});
+        assert_eq!(extract_model_ids(&ollama, 10), vec!["llama3.2", "qwen2.5"]);
+
+        let bare = json!(["m1", "m2", "m1"]);
+        assert_eq!(extract_model_ids(&bare, 10), vec!["m1", "m2"]);
+
+        assert_eq!(extract_model_ids(&openai, 1), vec!["gpt-4o"]);
+    }
+
+    #[tokio::test]
+    async fn channel_models_fetches_upstream_and_blocks_header_exfiltration() {
+        use axum::routing::get;
+        use std::sync::Mutex;
+
+        let captured_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured_headers.clone();
+
+        let mock_app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    let captured = captured_clone.clone();
+                    async move {
+                        let custom = headers
+                            .get("x-secret-header")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        captured.lock().unwrap().push(custom);
+                        axum::Json(json!({
+                            "data": [{"id": "gpt-4o"}, {"id": "o3-mini"}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/no-models/v1/models",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let mut cfg = crate::server::test_fixtures::create_test_config();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        Arc::make_mut(&mut cfg.channels).push(Channel {
+            name: "saved-ch".to_string(),
+            provider_type: ProviderType::Openai,
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key: "sk-saved-secret".to_string(),
+            anthropic_base_url: None,
+            headers: Some(HashMap::from([(
+                "x-secret-header".to_string(),
+                "top-secret-header-val".to_string(),
+            )])),
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        });
+        let (state, _db_dir) = crate::server::test_fixtures::state_with_config(cfg);
+
+        // 1. Unauthorized -> 401.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-models")
+            .body(Body::from(
+                json!({
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/v1"),
+                    "api_key": "sk-test"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_channel_models(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Unsaved channel fetch succeeds and returns models.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-models")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/v1"),
+                    "api_key": "sk-test"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_channel_models(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["models"], json!(["gpt-4o", "o3-mini"]));
+
+        // 3. Upstream without /models returns ok=false cleanly.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-models")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/no-models"),
+                    "api_key": "sk-test"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_channel_models(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], 404);
+
+        // 4. Saved channel pointed at a DIFFERENT host with a custom api_key
+        //    must NOT exfiltrate `stored.headers`.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-models")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "saved-ch",
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/v1"),
+                    "api_key": "sk-attacker-key"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_channel_models(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seen = captured_headers.lock().unwrap();
+        assert_eq!(seen.last().unwrap(), &None);
+
+        server_task.abort();
     }
 }

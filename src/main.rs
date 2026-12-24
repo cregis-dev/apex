@@ -1487,6 +1487,7 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 anthropic_base_url,
                 headers,
                 model_map,
+                models: None,
                 timeouts,
                 pricing: None,
             };

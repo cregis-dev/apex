@@ -36,6 +36,7 @@ async fn e2e_openai_route_success() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -104,6 +105,7 @@ async fn e2e_openai_embeddings_route_forwards_path_and_body() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -197,6 +199,7 @@ async fn e2e_global_auth_required() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -240,6 +243,7 @@ async fn e2e_fallback_on_failure() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -251,6 +255,7 @@ async fn e2e_fallback_on_failure() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -342,6 +347,7 @@ async fn admin_list_masks_keys() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -545,6 +551,7 @@ async fn e2e_retry_succeeds_after_transient_upstream_failures() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -708,6 +715,7 @@ async fn channel_test_uses_stored_key_and_probes_both_protocols() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -827,6 +835,7 @@ async fn channel_test_refuses_stored_key_for_a_new_host() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -1005,6 +1014,7 @@ async fn upstream_header_timeout_triggers_fallback_when_primary_hangs() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -1016,6 +1026,7 @@ async fn upstream_header_timeout_triggers_fallback_when_primary_hangs() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -1118,6 +1129,7 @@ async fn channel_test_does_not_append_v1_when_base_url_ends_with_version_suffix(
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });

@@ -30,6 +30,7 @@ async fn test_observability_metrics() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });

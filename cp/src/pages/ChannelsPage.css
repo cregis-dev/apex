@@ -55,3 +55,27 @@
 .channel-test-pre { margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--ink-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-xs); }
 .channel-test-pre.is-err { color: var(--err); background: var(--err-soft); border-color: transparent; }
 .channel-test-copy { justify-self: start; display: inline-flex; align-items: center; gap: 4px; padding: 0; border: none; background: none; color: var(--brand); font-size: 11px; cursor: pointer; }
+
+/* Supported models editor inside the channel editor. */
+.channel-models { display: grid; gap: 10px; }
+.channel-models-controls { display: flex; gap: 8px; align-items: center; }
+.channel-models-notice { padding: 8px 12px; border-radius: var(--r-sm); font-size: 12px; }
+.channel-models-notice.is-err { background: var(--err-soft); color: var(--err); }
+.channel-models-notice.is-info { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--border); }
+.channel-models-picker { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); }
+.channel-models-picker-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.channel-models-picker-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+.channel-models-picker-actions { display: inline-flex; align-items: center; gap: 10px; }
+.channel-models-link { padding: 0; border: none; background: none; color: var(--brand); font-size: 11px; cursor: pointer; }
+.channel-models-link:disabled { opacity: 0.45; cursor: default; }
+.channel-models-list { max-height: 210px; overflow-y: auto; display: grid; gap: 2px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-xs); }
+.channel-models-option { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: var(--r-xs); cursor: pointer; font-family: var(--font-mono); font-size: 12px; color: var(--ink); user-select: none; }
+.channel-models-option:hover { background: var(--surface-2); }
+.channel-models-option input { margin: 0; flex-shrink: 0; }
+.channel-models-option span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-models-selected-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.channel-models-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.channel-model-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 6px 2px 8px; border-radius: var(--r-xs); background: var(--surface-2); border: 1px solid var(--border); font-family: var(--font-mono); font-size: 11px; color: var(--ink); }
+.channel-model-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-model-chip button { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: none; background: none; color: var(--muted); cursor: pointer; line-height: 1; }
+.channel-model-chip button:hover { color: var(--err); }

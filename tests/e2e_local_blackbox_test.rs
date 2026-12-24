@@ -725,6 +725,7 @@ APEX_UPSTREAM_1_MODEL=reload-primary-model
             "apex-test-chat".to_string(),
             "reload-secondary-model".to_string(),
         )])),
+        models: None,
         timeouts: None,
         pricing: None,
     });

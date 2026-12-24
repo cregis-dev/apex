@@ -38,6 +38,7 @@ pub(crate) async fn handle_admin_channels(
                 "base_url": channel.base_url,
                 "anthropic_base_url": channel.anthropic_base_url,
                 "model_map": channel.model_map,
+                "models": channel.models,
                 "pricing": channel.pricing
             })
         })
@@ -79,6 +80,8 @@ struct CreateChannelRequest {
     headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     model_map: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
     /// Name of the pricing rule this channel bills under. Omit / `null` ⇒ untracked.
     #[serde(default)]
     pricing: Option<String>,
@@ -102,6 +105,9 @@ struct UpdateChannelRequest {
     headers: Option<Option<std::collections::HashMap<String, String>>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional_str_map")]
     model_map: Option<Option<std::collections::HashMap<String, String>>>,
+    /// `Some(None)` clears the supported models list; `Some(Some(_))` sets it.
+    #[serde(default, deserialize_with = "deserialize_optional_optional_str_vec")]
+    models: Option<Option<Vec<String>>>,
     /// `None` leaves the pricing rule unchanged; `Some("")` clears it (untracked);
     /// `Some(name)` sets it. The name must be an existing pricing rule.
     #[serde(default)]
@@ -143,6 +149,50 @@ where
     }
 }
 
+fn deserialize_optional_optional_str_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::Array(items) => {
+            let parsed = items
+                .into_iter()
+                .map(|item| match item {
+                    serde_json::Value::String(s) => Ok(s),
+                    other => Err(serde::de::Error::custom(format!(
+                        "models entries must be strings, got {other:?}"
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(Some(parsed)))
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "models must be null or an array, got {other:?}"
+        ))),
+    }
+}
+
+/// Trim, drop blanks, deduplicate (preserving order); returns `None` when empty.
+fn normalize_models(models: Option<Vec<String>>) -> Option<Vec<String>> {
+    let list = models?;
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<String> = list
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty() && seen.insert(m.clone()))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn channel_json_response(channel: &crate::config::Channel) -> serde_json::Value {
     json!({
         "name": channel.name,
@@ -150,6 +200,7 @@ fn channel_json_response(channel: &crate::config::Channel) -> serde_json::Value 
         "base_url": channel.base_url,
         "anthropic_base_url": channel.anthropic_base_url,
         "model_map": channel.model_map,
+        "models": channel.models,
         "pricing": channel.pricing,
     })
 }
@@ -204,7 +255,7 @@ pub(crate) async fn handle_admin_create_channel(
         return resp;
     }
 
-    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, 512 * 1024).await {
         Ok(b) => b,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "Failed to read body"),
     };
@@ -237,6 +288,7 @@ pub(crate) async fn handle_admin_create_channel(
             .filter(|v| !v.is_empty()),
         headers: payload.headers,
         model_map: payload.model_map,
+        models: normalize_models(payload.models),
         timeouts: None,
         pricing: payload.pricing.filter(|v| !v.is_empty()),
     };
@@ -282,7 +334,7 @@ pub(crate) async fn handle_admin_update_channel(
         return resp;
     }
 
-    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, 512 * 1024).await {
         Ok(b) => b,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "Failed to read body"),
     };
@@ -343,6 +395,9 @@ pub(crate) async fn handle_admin_update_channel(
         }
         if let Some(model_map) = payload.model_map {
             channel.model_map = model_map;
+        }
+        if let Some(models) = payload.models {
+            channel.models = normalize_models(models);
         }
         if let Some(pricing) = payload.pricing {
             channel.pricing = if pricing.is_empty() {
@@ -411,4 +466,99 @@ pub(crate) async fn handle_admin_delete_channel(
         .header("content-type", "application/json")
         .body(Body::from(json!({"deleted": channel_name}).to_string()))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::test_fixtures::{create_test_config, state_with_config};
+
+    #[tokio::test]
+    async fn create_and_update_channel_models_normalizes_and_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = create_test_config();
+        cfg.hot_reload.config_path = path.to_string_lossy().to_string();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        crate::config::save_config(&path, &cfg).unwrap();
+        let (state, _db_dir) = state_with_config(cfg);
+
+        // Create channel with models (including whitespace, empty, and duplicates).
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/admin/channels")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "openai-custom",
+                    "provider_type": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                    "models": [" gpt-4o ", "gpt-4o", "", "o3-mini"]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_create_channel(State(state.clone()), create_req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["models"], json!(["gpt-4o", "o3-mini"]));
+
+        // Verify persisted on disk.
+        let disk = crate::config::load_config(&path).unwrap();
+        let ch = disk
+            .channels
+            .iter()
+            .find(|c| c.name == "openai-custom")
+            .unwrap();
+        assert_eq!(
+            ch.models,
+            Some(vec!["gpt-4o".to_string(), "o3-mini".to_string()])
+        );
+
+        // PATCH without `models` leaves it untouched.
+        let patch_unrelated = Request::builder()
+            .method("PATCH")
+            .uri("/admin/channels/openai-custom")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({"base_url": "https://api.openai.com/v1"}).to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_update_channel(
+            State(state.clone()),
+            axum::extract::Path("openai-custom".to_string()),
+            patch_unrelated,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["models"], json!(["gpt-4o", "o3-mini"]));
+
+        // PATCH with `models: null` clears the list.
+        let patch_clear = Request::builder()
+            .method("PATCH")
+            .uri("/admin/channels/openai-custom")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(json!({"models": null}).to_string()))
+            .unwrap();
+        let resp = handle_admin_update_channel(
+            State(state.clone()),
+            axum::extract::Path("openai-custom".to_string()),
+            patch_clear,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["models"], serde_json::Value::Null);
+    }
 }

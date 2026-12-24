@@ -97,9 +97,11 @@ pub(super) async fn handle_models(
 
     // -- 1. Collect candidate model ids ------------------------------------
     // Anything that is a literal model name in the rules of a router this
-    // team is allowed to use. Glob patterns like "*" / "deepseek-*" are
+    // team is allowed to use, plus explicit `models` configured on channels
+    // referenced by those routers. Glob patterns like "*" / "deepseek-*" are
     // skipped because OpenAI's list-models payload requires concrete ids.
     let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let mut referenced_channels: BTreeSet<String> = BTreeSet::new();
     for router_name in &team.policy.allowed_routers {
         let Some(router) = config.routers.iter().find(|r| &r.name == router_name) else {
             continue;
@@ -108,6 +110,27 @@ pub(super) async fn handle_models(
             for pattern in &rule.match_spec.models {
                 if !is_glob_pattern(pattern) {
                     candidates.insert(pattern.clone());
+                }
+            }
+            for target in &rule.channels {
+                referenced_channels.insert(target.name.clone());
+            }
+        }
+        for target in &router.channels {
+            referenced_channels.insert(target.name.clone());
+        }
+        for name in &router.fallback_channels {
+            referenced_channels.insert(name.clone());
+        }
+    }
+    for ch_name in referenced_channels {
+        if let Some(ch) = config.channels.iter().find(|c| c.name == ch_name)
+            && let Some(models) = &ch.models
+        {
+            for model in models {
+                let model = model.trim();
+                if !model.is_empty() && !is_glob_pattern(model) {
+                    candidates.insert(model.to_string());
                 }
             }
         }
@@ -300,6 +323,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         });
@@ -653,5 +677,38 @@ mod tests {
         assert_eq!(entry["owned_by"], "openai"); // test-channel's provider_type
         assert_eq!(entry["apex"]["router"], "test-router");
         assert_eq!(entry["apex"]["channel"], "test-channel");
+    }
+
+    #[tokio::test]
+    async fn handle_models_includes_channel_configured_models() {
+        let (state, _dir) = build_models_state(
+            vec![rule_matching(&["*"])],
+            Some(vec!["gpt-*".to_string(), "o3-*".to_string()]),
+        );
+        {
+            let mut cfg = state.config.write().unwrap();
+            let channels = Arc::make_mut(&mut cfg.channels);
+            channels[0].models = Some(vec![
+                " gpt-4o ".to_string(),
+                "o3-mini".to_string(),
+                "claude-3-haiku".to_string(),
+                "gpt-*".to_string(),
+            ]);
+        }
+
+        let (status, body) = fetch_models(
+            state,
+            Some(TeamContext {
+                team_id: "test-team".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = ids_in(&body);
+        assert!(ids.contains(&"gpt-4o".to_string()));
+        assert!(ids.contains(&"o3-mini".to_string()));
+        // Filtered by team policy and glob check:
+        assert!(!ids.contains(&"claude-3-haiku".to_string()));
+        assert!(!ids.contains(&"gpt-*".to_string()));
     }
 }
