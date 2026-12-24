@@ -11,6 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.15.0] - 2026-12-24
+
+Adds one-click user API key rotation and channel-level supported model
+configuration with upstream `/models` discovery.
+
+### Added
+- **User (Team) API key reset.** Added `POST /admin/teams/:team_id/api_key/reset`
+  to rotate a user's API key atomically (auto-generating a cryptographically
+  random `sk-apex-…` key via `OsRng` or accepting an explicit replacement key
+  with uniqueness validation), returning the new key once with
+  `Cache-Control: no-store` (#80). The Control Plane Users page gains a
+  **Reset API key** action with a confirmation prompt and one-time reveal modal.
+- **Channel supported models & upstream `/models` discovery.** Channels now
+  support an optional, backward-compatible `models` list in `config.json` and
+  `/admin/channels` CRUD, plus a new `POST /admin/channel-models` endpoint that
+  fetches available models from `base_url`'s `/models` endpoint (supporting
+  OpenAI `data[].id`, Ollama/Gemini `models[].name`, and bare arrays, up to
+  4 MiB / 2,000 models) (#80).
+  - The Control Plane Channel editor adds a **Supported models** section with
+    **Fetch /models**, a searchable multi-select picker, manual/batch entry,
+    and removable model chips, while displaying model counts on the Channels
+    table.
+  - `GET /v1/models` now includes configured `channel.models` for channels
+    referenced by the team's allowed routers (filtered by team `allowed_models`
+    and router rules).
+
+### Security
+- Hardened `POST /admin/channel-test` and `POST /admin/channel-models` with
+  fail-closed `known_origins` verification so stored custom `headers` (which
+  may hold secondary credentials) are never forwarded to an arbitrary host even
+  when a custom `api_key` is supplied (#80).
+
 ## [0.14.1] - 2026-12-21
 
 Hardens upstream SSRF defenses, response-header timeouts, and config persistence,
