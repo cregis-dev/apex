@@ -7,7 +7,7 @@ import Modal from '../components/Modal.tsx'
 import RateLimitEditor from '../components/RateLimitEditor.tsx'
 import StatusPill from '../components/StatusPill.tsx'
 import { useToast } from '../components/Toast.tsx'
-import { api } from '../lib/api.ts'
+import { api, errorMessage } from '../lib/api.ts'
 import type { AdminRouter, AdminTeam, CreateTeamRequest, RateLimit, UpdateTeamRequest } from '../lib/types.ts'
 
 // Naming note: on the wire a `Team` record with its `id` is one API key = one
@@ -356,7 +356,9 @@ export default function TeamsPage() {
   const [editorInitial, setEditorInitial] = useState<TeamFormState>(emptyForm())
   const [editorError, setEditorError] = useState<string | undefined>()
   const [editingTeam, setEditingTeam] = useState<AdminTeam | null>(null)
-  const [createdKey, setCreatedKey] = useState<AdminTeam | null>(null)
+  const [revealedKey, setRevealedKey] = useState<{ team: AdminTeam; reason: 'created' | 'reset' } | null>(null)
+  const [pendingReset, setPendingReset] = useState<AdminTeam | null>(null)
+  const [resetError, setResetError] = useState<string | undefined>()
   const [pendingDelete, setPendingDelete] = useState<AdminTeam | null>(null)
   const [deleteError, setDeleteError] = useState<string | undefined>()
   const [rlTeam, setRlTeam] = useState<AdminTeam | null>(null)
@@ -372,11 +374,25 @@ export default function TeamsPage() {
     onSuccess: (created) => {
       invalidate()
       setEditorOpen(false)
-      setCreatedKey(created)
+      setRevealedKey({ team: created, reason: 'created' })
       push(`User "${created.id}" created`, 'ok')
     },
     onError: (err: unknown) => {
       setEditorError(err instanceof Error ? err.message : 'Failed to create user')
+    },
+  })
+
+  const resetKeyMutation = useMutation({
+    mutationFn: (id: string) => api.resetTeamApiKey(id),
+    onSuccess: (updated) => {
+      invalidate()
+      setPendingReset(null)
+      setResetError(undefined)
+      setRevealedKey({ team: updated, reason: 'reset' })
+      push(`API key reset for "${updated.id}"`, 'ok')
+    },
+    onError: (err: unknown) => {
+      setResetError(errorMessage(err))
     },
   })
 
@@ -681,7 +697,7 @@ export default function TeamsPage() {
                         <th>Routers</th>
                         <th>Models</th>
                         <th>Rate limit</th>
-                        <th style={{ textAlign: 'right', width: 140 }}>Actions</th>
+                        <th style={{ textAlign: 'right', width: 172 }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -786,6 +802,14 @@ export default function TeamsPage() {
                                 </button>
                                 <button
                                   className="btn btn-ghost btn-sm"
+                                  title="Reset API key"
+                                  onClick={() => { setPendingReset(team); setResetError(undefined) }}
+                                  style={{ padding: '0 8px' }}
+                                >
+                                  <Icon name="key" size={13} />
+                                </button>
+                                <button
+                                  className="btn btn-ghost btn-sm"
                                   title="Edit"
                                   onClick={() => openEdit(team)}
                                   style={{ padding: '0 8px' }}
@@ -826,23 +850,31 @@ export default function TeamsPage() {
         onSubmit={submitEditor}
       />
 
-      {/* Reveal newly-created api key */}
+      {/* Reveal newly-created or newly-reset api key */}
       <Modal
-        open={!!createdKey}
-        onClose={() => setCreatedKey(null)}
-        title="API key — save it now"
+        open={!!revealedKey}
+        onClose={() => setRevealedKey(null)}
+        title={revealedKey?.reason === 'reset' ? 'New API key — save it now' : 'API key — save it now'}
         width={520}
         footer={
-          <button className="btn btn-primary btn-sm" onClick={() => setCreatedKey(null)}>
+          <button className="btn btn-primary btn-sm" onClick={() => setRevealedKey(null)}>
             Done
           </button>
         }
       >
-        {createdKey && (
+        {revealedKey && (
           <div>
             <p style={{ margin: '0 0 14px', fontSize: 13, color: 'var(--ink-2)' }}>
-              This is the only time the full key for <strong>{createdKey.id}</strong> will be shown.
-              Copy it now and hand it to the user.
+              {revealedKey.reason === 'reset' ? (
+                <>
+                  The previous key for <strong>{revealedKey.team.id}</strong> has been revoked.
+                  Copy this new key now and hand it to the user.
+                </>
+              ) : (
+                <>
+                  Copy the new key for <strong>{revealedKey.team.id}</strong> now and hand it to the user.
+                </>
+              )}
             </p>
             <div style={{
               display: 'flex', alignItems: 'center', gap: 8,
@@ -853,12 +885,12 @@ export default function TeamsPage() {
                 fontFamily: 'var(--font-mono)', fontSize: 12,
                 flex: 1, wordBreak: 'break-all',
               }}>
-                {createdKey.api_key ?? '(server did not return the key)'}
+                {revealedKey.team.api_key ?? '(server did not return the key)'}
               </code>
               <button
                 className="btn btn-sm"
-                disabled={!createdKey.api_key}
-                onClick={() => createdKey.api_key && copy(createdKey.api_key, 'API key copied')}
+                disabled={!revealedKey.team.api_key}
+                onClick={() => revealedKey.team.api_key && copy(revealedKey.team.api_key, 'API key copied')}
               >
                 <Icon name="copy" size={13} /> Copy
               </button>
@@ -868,8 +900,55 @@ export default function TeamsPage() {
               background: 'var(--info-soft)', color: 'var(--info)',
               borderRadius: 'var(--r-sm)', fontSize: 12,
             }}>
-              On subsequent loads this key will appear masked. To rotate, delete and re-create the user.
+              On subsequent loads this key will appear masked. You can copy or reset it anytime from the Users table.
             </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Reset API key confirmation */}
+      <Modal
+        open={!!pendingReset}
+        onClose={() => { if (!resetKeyMutation.isPending) { setPendingReset(null); setResetError(undefined) } }}
+        title="Reset API key"
+        width={460}
+        footer={
+          <>
+            <button
+              className="btn btn-sm"
+              onClick={() => { setPendingReset(null); setResetError(undefined) }}
+              disabled={resetKeyMutation.isPending}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn btn-sm"
+              style={{ background: 'var(--warn)', color: '#fff', borderColor: 'transparent' }}
+              disabled={resetKeyMutation.isPending}
+              onClick={() => pendingReset && resetKeyMutation.mutate(pendingReset.id)}
+            >
+              {resetKeyMutation.isPending
+                ? <span className="spinner" style={{ width: 12, height: 12 }} />
+                : <Icon name="key" size={13} />}
+              Reset API key
+            </button>
+          </>
+        }
+      >
+        {pendingReset && (
+          <div style={{ fontSize: 13, color: 'var(--ink-2)' }}>
+            <p style={{ marginTop: 0 }}>
+              Generate a new API key for <strong>{pendingReset.id}</strong>?
+            </p>
+            <p>
+              The current key will be invalidated immediately — any client still using it will
+              receive <code>401 Invalid Team API Key</code> until updated with the new key.
+            </p>
+            {resetError && (
+              <div style={{ marginTop: 10, padding: '8px 12px', borderRadius: 'var(--r-sm)', background: 'var(--err-soft)', color: 'var(--err)', fontSize: 12 }}>
+                {resetError}
+              </div>
+            )}
           </div>
         )}
       </Modal>

@@ -93,6 +93,7 @@ mod tests {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             });
@@ -132,6 +133,7 @@ mod tests {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             });

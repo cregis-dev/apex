@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import './ChannelsPage.css'
@@ -10,6 +10,7 @@ import { useToast } from '../components/Toast.tsx'
 import { api, errorMessage } from '../lib/api.ts'
 import type {
   AdminChannel,
+  ChannelModelsRequest,
   ChannelTestRequest,
   ChannelTestResult,
   CreateChannelRequest,
@@ -80,6 +81,10 @@ function sameModelMap(a: Record<string, string>, b: Record<string, string>): boo
   const ka = Object.keys(a)
   const kb = Object.keys(b)
   return ka.length === kb.length && ka.every((k) => b[k] === a[k])
+}
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i])
 }
 
 /** Source model names typed more than once — one would silently shadow the other. */
@@ -236,6 +241,7 @@ function ConnectionTest({ mode, channelName, form, blockedReason }: ConnectionTe
   const stale = results !== null && ranWith !== testSignature(form, model)
   const modelMap = rowsToModelMap(form.model_map)
   const suggestions = [...new Set([
+    ...form.models,
     ...Object.keys(modelMap),
     ...(results ?? []).flatMap((r) => r.models ?? []),
   ])]
@@ -330,6 +336,291 @@ function ConnectionTest({ mode, channelName, form, blockedReason }: ConnectionTe
   )
 }
 
+interface SupportedModelsEditorProps {
+  mode: 'create' | 'edit'
+  channelName: string
+  form: ChannelFormState
+  blockedReason?: string
+  onChange: (models: string[]) => void
+}
+
+/**
+ * Lets the admin declare which models this channel supports — either by
+ * fetching `/models` from `base_url` and picking from the list, or by adding
+ * model IDs manually.
+ */
+function SupportedModelsEditor({
+  mode, channelName, form, blockedReason, onChange,
+}: SupportedModelsEditorProps) {
+  const [manualInput, setManualInput] = useState('')
+  const [fetching, setFetching] = useState(false)
+  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null)
+  const [notice, setNotice] = useState<{ kind: 'err' | 'info'; text: string; detail?: string } | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const fetchSeq = useRef(0)
+
+  // Clear stale fetched list/notice whenever the target endpoint changes.
+  useEffect(() => {
+    fetchSeq.current += 1
+    setFetching(false)
+    setFetchedModels(null)
+    setPickerOpen(false)
+    setNotice(null)
+    setSearch('')
+  }, [form.provider_type, form.base_url.trim()])
+
+  const selectedSet = new Set(form.models)
+
+  function addManual() {
+    const items = manualInput
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (items.length === 0) return
+    const next = [...form.models]
+    for (const item of items) {
+      if (!selectedSet.has(item)) {
+        next.push(item)
+        selectedSet.add(item)
+      }
+    }
+    onChange(next)
+    setManualInput('')
+  }
+
+  function removeModel(model: string) {
+    onChange(form.models.filter((m) => m !== model))
+  }
+
+  function toggleModel(model: string) {
+    if (selectedSet.has(model)) {
+      onChange(form.models.filter((m) => m !== model))
+    } else {
+      onChange([...form.models, model])
+    }
+  }
+
+  async function fetchFromUpstream() {
+    const body: ChannelModelsRequest = {
+      provider_type: form.provider_type,
+      base_url: form.base_url.trim(),
+    }
+    if (mode === 'edit') body.name = channelName
+    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
+
+    const seq = ++fetchSeq.current
+    setFetching(true)
+    setNotice(null)
+    try {
+      const res = await api.fetchChannelModels(body)
+      if (seq !== fetchSeq.current) return
+      if (!res.ok) {
+        setFetchedModels(null)
+        setPickerOpen(false)
+        setNotice({
+          kind: 'err',
+          text: res.message || 'Could not fetch /models from this base URL. You can still add models manually below.',
+          detail: res.detail,
+        })
+      } else if (res.models.length === 0) {
+        setFetchedModels([])
+        setPickerOpen(false)
+        setNotice({
+          kind: 'info',
+          text: 'The /models endpoint answered, but returned no models. Add model IDs manually below.',
+        })
+      } else {
+        setFetchedModels(res.models)
+        setPickerOpen(true)
+        setSearch('')
+      }
+    } catch (err) {
+      if (seq !== fetchSeq.current) return
+      setFetchedModels(null)
+      setPickerOpen(false)
+      setNotice({ kind: 'err', text: errorMessage(err) })
+    } finally {
+      if (seq === fetchSeq.current) setFetching(false)
+    }
+  }
+
+  const filteredFetched = (fetchedModels ?? []).filter((m) =>
+    !search.trim() || m.toLowerCase().includes(search.trim().toLowerCase()),
+  )
+
+  function selectAllFiltered() {
+    const next = [...form.models]
+    for (const m of filteredFetched) {
+      if (!selectedSet.has(m)) {
+        next.push(m)
+        selectedSet.add(m)
+      }
+    }
+    onChange(next)
+  }
+
+  function deselectAllFiltered() {
+    const toRemove = new Set(filteredFetched)
+    onChange(form.models.filter((m) => !toRemove.has(m)))
+  }
+
+  return (
+    <div className="channel-models">
+      <div className="channel-models-controls">
+        <input
+          className="input"
+          value={manualInput}
+          onChange={(e) => setManualInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              addManual()
+            }
+          }}
+          placeholder="Add model ID (comma-separated), e.g. gpt-4o"
+          aria-label="Add model ID"
+          style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)' }}
+        />
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={addManual}
+          disabled={!manualInput.trim()}
+          style={{ height: 36, flexShrink: 0 }}
+        >
+          <Icon name="plus" size={12} /> Add
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void fetchFromUpstream()}
+          disabled={fetching || !!blockedReason}
+          title={blockedReason || 'Fetch available models from base_url /models'}
+          style={{ height: 36, flexShrink: 0 }}
+        >
+          {fetching
+            ? <span className="spinner" style={{ width: 12, height: 12 }} />
+            : <Icon name="download" size={12} />}
+          {fetching ? 'Fetching…' : 'Fetch /models'}
+        </button>
+      </div>
+
+      {notice && (
+        <div className={`channel-models-notice is-${notice.kind}`}>
+          <div>{notice.text}</div>
+          {notice.detail && (
+            <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 11, opacity: 0.9 }}>
+              {notice.detail}
+            </div>
+          )}
+        </div>
+      )}
+
+      {fetchedModels && fetchedModels.length > 0 && !pickerOpen && (
+        <div className="channel-models-picker-meta">
+          <span>Fetched {fetchedModels.length} models from upstream.</span>
+          <button type="button" className="channel-models-link" onClick={() => setPickerOpen(true)}>
+            Show picker
+          </button>
+        </div>
+      )}
+
+      {pickerOpen && fetchedModels && fetchedModels.length > 0 && (
+        <div className="channel-models-picker">
+          <div className="channel-models-picker-head">
+            <input
+              className="input btn-sm"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={`Filter ${fetchedModels.length} fetched models…`}
+              aria-label="Filter fetched models"
+              style={{ flex: 1, minWidth: 160, height: 30, fontSize: 12 }}
+            />
+            <button
+              type="button"
+              className="channel-models-link"
+              onClick={() => setPickerOpen(false)}
+            >
+              Hide
+            </button>
+          </div>
+          <div className="channel-models-picker-meta">
+            <span>
+              Showing {filteredFetched.length} of {fetchedModels.length}
+            </span>
+            <span className="channel-models-picker-actions">
+              <button
+                type="button"
+                className="channel-models-link"
+                onClick={selectAllFiltered}
+                disabled={filteredFetched.length === 0}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                className="channel-models-link"
+                onClick={deselectAllFiltered}
+                disabled={filteredFetched.length === 0}
+              >
+                Deselect all
+              </button>
+            </span>
+          </div>
+          <div className="channel-models-list" role="listbox" aria-label="Available models">
+            {filteredFetched.length === 0 ? (
+              <div style={{ padding: '12px 8px', fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
+                No fetched models match “{search}”.
+              </div>
+            ) : (
+              filteredFetched.map((m) => (
+                <label key={m} className="channel-models-option" title={m}>
+                  <input
+                    type="checkbox"
+                    checked={selectedSet.has(m)}
+                    onChange={() => toggleModel(m)}
+                  />
+                  <span>{m}</span>
+                </label>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {form.models.length > 0 && (
+        <>
+          <div className="channel-models-selected-head">
+            <span>{form.models.length} model{form.models.length === 1 ? '' : 's'} selected</span>
+            <button
+              type="button"
+              className="channel-models-link"
+              onClick={() => onChange([])}
+            >
+              Clear all
+            </button>
+          </div>
+          <div className="channel-models-chips">
+            {form.models.map((m) => (
+              <span key={m} className="channel-model-chip" title={m}>
+                <span>{m}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${m}`}
+                  onClick={() => removeModel(m)}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 interface ChannelFormState {
   name: string
   provider_type: ProviderType
@@ -339,6 +630,7 @@ interface ChannelFormState {
   keep_existing_key: boolean
   /** Selected pricing rule name, or '' for untracked. */
   pricing: string
+  models: string[]
   model_map: ModelMapRow[]
 }
 
@@ -351,6 +643,7 @@ function emptyForm(): ChannelFormState {
     api_key: '',
     keep_existing_key: false,
     pricing: '',
+    models: [],
     model_map: [],
   }
 }
@@ -364,6 +657,7 @@ function channelToForm(ch: AdminChannel): ChannelFormState {
     api_key: '',
     keep_existing_key: true,
     pricing: ch.pricing ?? '',
+    models: ch.models ?? [],
     model_map: modelMapToRows(ch.model_map),
   }
 }
@@ -448,6 +742,11 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
       .filter((u) => u.trim())
       .map(originOf)
       .some((o) => o !== null && !savedOrigins.includes(o))
+  const storedKeyToNewBaseHost = mode === 'edit' && form.keep_existing_key
+    && (() => {
+      const o = originOf(form.base_url)
+      return o !== null && !savedOrigins.includes(o)
+    })()
 
   return (
     <Modal
@@ -582,6 +881,24 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
               : storedKeyToNewHost
                 ? 'The host changed — tick “Replace the current key” and enter the key to test a new host'
                 : undefined}
+          />
+        </Field>
+
+        <Field
+          label="Supported models (optional)"
+          hint="Fetch from the upstream /models endpoint and pick from the list, or add model IDs manually."
+        >
+          <SupportedModelsEditor
+            mode={mode}
+            channelName={initial.name}
+            form={form}
+            blockedReason={baseInvalid
+              ? 'Enter a base URL first'
+              : keyInvalid ? 'Enter an API key first'
+              : storedKeyToNewBaseHost
+                ? 'The base URL host changed — tick “Replace the current key” and enter the key to fetch from a new host'
+                : undefined}
+            onChange={(models) => setForm((f) => ({ ...f, models }))}
           />
         </Field>
 
@@ -807,6 +1124,7 @@ export default function ChannelsPage() {
         api_key: form.api_key,
         anthropic_base_url: form.anthropic_base_url.trim() || null,
         model_map: Object.keys(modelMap).length ? modelMap : null,
+        models: form.models.length ? form.models : null,
         pricing: form.pricing || null,
       })
     } else if (editingName) {
@@ -825,6 +1143,9 @@ export default function ChannelsPage() {
       // null clears the map server-side; omitting the field leaves it untouched.
       if (!sameModelMap(modelMap, original.model_map ?? {})) {
         body.model_map = Object.keys(modelMap).length ? modelMap : null
+      }
+      if (!sameStringList(form.models, original.models ?? [])) {
+        body.models = form.models.length ? form.models : null
       }
       // '' from the dropdown means "untracked"; send it (empty clears on the server).
       if (form.pricing !== (original.pricing ?? '')) {
@@ -922,6 +1243,13 @@ export default function ChannelsPage() {
                                   <span>{ch.provider_type}</span>
                                   {ch.anthropic_base_url && (
                                     <span className="channel-dual" title="OpenAI-compatible and Anthropic endpoints">Dual</span>
+                                  )}
+                                  {(ch.models ?? []).length > 0 && (
+                                    <span
+                                      title={`Supported models\n${(ch.models ?? []).join('\n')}`}
+                                    >
+                                      {(ch.models ?? []).length} model{(ch.models ?? []).length === 1 ? '' : 's'}
+                                    </span>
                                   )}
                                   {Object.keys(ch.model_map ?? {}).length > 0 && (
                                     <span

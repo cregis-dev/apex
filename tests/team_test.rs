@@ -25,6 +25,7 @@ async fn test_team_allowed_models_case_insensitive() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -99,6 +100,7 @@ async fn test_team_allowed_models_glob() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -173,6 +175,7 @@ async fn test_team_policy_enforcement() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -248,6 +251,7 @@ async fn test_team_auth_x_api_key() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -323,6 +327,7 @@ async fn test_team_auth_x_api_key_policy() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -401,6 +406,7 @@ async fn test_invalid_key_rejection() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -522,6 +528,7 @@ async fn test_valid_global_key_acceptance() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });

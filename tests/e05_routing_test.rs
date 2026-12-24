@@ -39,6 +39,7 @@ async fn test_rule_based_routing_priority() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });
@@ -50,6 +51,7 @@ async fn test_rule_based_routing_priority() {
         anthropic_base_url: None,
         headers: None,
         model_map: None,
+        models: None,
         timeouts: None,
         pricing: None,
     });

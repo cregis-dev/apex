@@ -5,6 +5,7 @@ import type {
   ChannelApiKeyEntry, TeamApiKeyEntry, ProviderTemplate,
   CreateTeamRequest, UpdateTeamRequest,
   CreateChannelRequest, UpdateChannelRequest, ChannelTestRequest, ChannelTestResult,
+  ChannelModelsRequest, ChannelModelsResponse,
   CreateRouterRequest, UpdateRouterRequest,
   CpInfo, PricingConfig, LogEntry,
   AuthStatus, AdminMe, AdminUserRow, AdminInviteRow, CreatedInvite, PasskeyRow,
@@ -103,6 +104,9 @@ export const api = {
   testChannel: (body: ChannelTestRequest) =>
     req<{ results: ChannelTestResult[] }>('POST', '/admin/channel-test', body),
 
+  fetchChannelModels: (body: ChannelModelsRequest) =>
+    req<ChannelModelsResponse>('POST', '/admin/channel-models', body),
+
   routers: () =>
     req<AdminListResponse<AdminRouter>>('GET', '/admin/routers'),
 
@@ -124,6 +128,10 @@ export const api = {
   // Reveal the *unmasked* api_key for a single team (admin-only).
   revealTeamApiKey: (id: string) =>
     req<{ id: string; api_key: string }>('GET', `/admin/teams/${encodeURIComponent(id)}/api_key`),
+
+  // Rotate / reset the api_key for a single team (admin-only).
+  resetTeamApiKey: (id: string, body?: { api_key?: string }) =>
+    req<AdminTeam>('POST', `/admin/teams/${encodeURIComponent(id)}/api_key/reset`, body),
 
   createTeam: (body: CreateTeamRequest) =>
     req<AdminTeam>('POST', '/admin/teams', body),

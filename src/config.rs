@@ -505,6 +505,10 @@ pub struct Channel {
     pub anthropic_base_url: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub model_map: Option<HashMap<String, String>>,
+    /// Explicit list of models supported by this channel (optional).
+    /// Can be populated by fetching `/models` from `base_url` or added manually.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
     pub timeouts: Option<Timeouts>,
     /// Name of the `pricing` rule this channel bills under. `None` ⇒ untracked
     /// (no cost computed). The rule decides pay-as-you-go vs subscription.

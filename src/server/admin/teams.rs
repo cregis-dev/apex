@@ -153,16 +153,15 @@ where
 }
 
 fn generate_team_api_key() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // Hex-encoded timestamp + a small random suffix from process state.
-    // Not cryptographically strong but unique per-team for in-config usage.
-    let pid = std::process::id() as u128;
-    let entropy = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(pid);
-    format!("sk-apex-{entropy:032x}")
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("sk-apex-{hex}")
 }
 
 fn teams_json_response(team: &crate::config::Team) -> serde_json::Value {
@@ -372,4 +371,283 @@ pub(crate) async fn handle_admin_delete_team(
         .header("content-type", "application/json")
         .body(Body::from(json!({"deleted": team_id}).to_string()))
         .unwrap()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ResetTeamApiKeyRequest {
+    /// Optional explicit replacement key. Omit (or send an empty body) to
+    /// auto-generate a new `sk-apex-…` key.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+pub(crate) async fn handle_admin_reset_team_api_key(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(team_id): axum::extract::Path<String>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
+        return resp;
+    }
+
+    let bytes = match axum::body::to_bytes(body, 16 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+    };
+    let payload: ResetTeamApiKeyRequest = if bytes.is_empty() {
+        ResetTeamApiKeyRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {err}"));
+            }
+        }
+    };
+
+    let custom_key = match payload.api_key {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "api_key must not be empty (omit field to auto-generate)",
+                );
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let (updated_team, new_key) = match commit_config(&state, |cfg| {
+        if !cfg.teams.iter().any(|t| t.id == team_id) {
+            return Err(error_response(StatusCode::NOT_FOUND, "Team not found"));
+        }
+
+        let new_key = if let Some(ref key) = custom_key {
+            if cfg
+                .teams
+                .iter()
+                .any(|t| t.id != team_id && t.api_key == *key)
+            {
+                return Err(error_response(
+                    StatusCode::CONFLICT,
+                    "A team with this api_key already exists",
+                ));
+            }
+            key.clone()
+        } else {
+            let mut candidate = generate_team_api_key();
+            while cfg.teams.iter().any(|t| t.api_key == candidate) {
+                candidate = generate_team_api_key();
+            }
+            candidate
+        };
+
+        let teams = Arc::make_mut(&mut cfg.teams);
+        let team = teams
+            .iter_mut()
+            .find(|t| t.id == team_id)
+            .expect("team verified above");
+        team.api_key = new_key.clone();
+        Ok((team.clone(), new_key))
+    }) {
+        Ok(result) => result,
+        Err(resp) => return resp,
+    };
+
+    tracing::info!("Team '{}' API key reset", team_id);
+
+    let mut payload_value = teams_json_response(&updated_team);
+    if let Some(obj) = payload_value.as_object_mut() {
+        obj.insert("api_key".to_string(), serde_json::Value::String(new_key));
+        obj.insert(
+            "api_key_revealed".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(Body::from(payload_value.to_string()))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::test_fixtures::{create_test_config, state_with_config};
+
+    #[tokio::test]
+    async fn reset_team_api_key_rotates_and_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = create_test_config();
+        cfg.hot_reload.config_path = path.to_string_lossy().to_string();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        Arc::make_mut(&mut cfg.teams).push(crate::config::Team {
+            id: "alice".to_string(),
+            api_key: "sk-old-alice".to_string(),
+            group: Some("eng".to_string()),
+            enabled: Some(true),
+            policy: crate::config::TeamPolicy {
+                allowed_routers: vec!["default".to_string()],
+                allowed_models: None,
+                rate_limit: None,
+            },
+        });
+        Arc::make_mut(&mut cfg.teams).push(crate::config::Team {
+            id: "bob".to_string(),
+            api_key: "sk-old-bob".to_string(),
+            group: None,
+            enabled: Some(true),
+            policy: crate::config::TeamPolicy {
+                allowed_routers: vec!["default".to_string()],
+                allowed_models: None,
+                rate_limit: None,
+            },
+        });
+        crate::config::save_config(&path, &cfg).unwrap();
+        let (state, _db_dir) = state_with_config(cfg);
+
+        // 1. Auto-generated reset with empty body.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/alice/api_key/reset")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("alice".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let new_key = body["api_key"].as_str().unwrap().to_string();
+        assert!(new_key.starts_with("sk-apex-"), "{new_key}");
+        assert_ne!(new_key, "sk-old-alice");
+        assert_eq!(body["api_key_revealed"], true);
+
+        // Verify in-memory and on-disk config updated.
+        let disk_cfg = crate::config::load_config(&path).unwrap();
+        let disk_alice = disk_cfg.teams.iter().find(|t| t.id == "alice").unwrap();
+        assert_eq!(disk_alice.api_key, new_key);
+        {
+            let mem_cfg = state.config.read().unwrap();
+            assert_eq!(
+                mem_cfg
+                    .teams
+                    .iter()
+                    .find(|t| t.id == "alice")
+                    .unwrap()
+                    .api_key,
+                new_key
+            );
+        }
+
+        // 1b. Unauthorized request -> 401 UNAUTHORIZED.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/alice/api_key/reset")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("alice".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 1c. Explicit custom api_key (trimmed) succeeds and persists.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/alice/api_key/reset")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({"api_key": "  sk-custom-alice-v2  "}).to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("alice".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["api_key"], "sk-custom-alice-v2");
+        assert_eq!(
+            crate::config::load_config(&path)
+                .unwrap()
+                .teams
+                .iter()
+                .find(|t| t.id == "alice")
+                .unwrap()
+                .api_key,
+            "sk-custom-alice-v2"
+        );
+
+        // 2. Collision with another team's key -> 409 CONFLICT.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/alice/api_key/reset")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(json!({"api_key": "sk-old-bob"}).to_string()))
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("alice".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 3. Explicit empty api_key -> 400 BAD_REQUEST.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/alice/api_key/reset")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(json!({"api_key": "   "}).to_string()))
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("alice".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Unknown team -> 404 NOT_FOUND.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/teams/nobody/api_key/reset")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_admin_reset_team_api_key(
+            State(state.clone()),
+            axum::extract::Path("nobody".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 }

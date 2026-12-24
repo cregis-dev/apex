@@ -1228,6 +1228,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1279,6 +1280,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1311,6 +1313,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1358,6 +1361,7 @@ mod tests {
             anthropic_base_url: Some("https://api.example.com/anthropic".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1404,6 +1408,7 @@ mod tests {
             anthropic_base_url: Some("https://api.example.com/anthropic".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1440,6 +1445,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1539,6 +1545,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1576,6 +1583,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1605,6 +1613,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1637,6 +1646,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1670,6 +1680,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1708,6 +1719,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1744,6 +1756,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1781,6 +1794,7 @@ mod tests {
             anthropic_base_url: Some("https://agg.example.com/anthropic".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1816,6 +1830,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1862,6 +1877,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: Some(model_map),
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1898,6 +1914,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1934,6 +1951,7 @@ mod tests {
             anthropic_base_url: Some("https://openrouter.ai/api".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -1979,6 +1997,7 @@ mod tests {
             anthropic_base_url: Some("https://openrouter.ai/api".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2013,6 +2032,7 @@ mod tests {
             anthropic_base_url: Some("https://api.z.ai/api/anthropic".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2052,6 +2072,7 @@ mod tests {
             anthropic_base_url: Some("https://api.z.ai/api/anthropic".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2100,6 +2121,7 @@ mod tests {
             anthropic_base_url: Some("http://localhost:11434".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2142,6 +2164,7 @@ mod tests {
             anthropic_base_url: Some("http://localhost:11434".to_string()),
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2187,6 +2210,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2209,6 +2233,7 @@ mod tests {
             anthropic_base_url: None,
             headers: Some(extra),
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };
@@ -2249,6 +2274,7 @@ mod tests {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             };
@@ -2301,6 +2327,7 @@ mod tests {
                 anthropic_base_url: None,
                 headers: None,
                 model_map: None,
+                models: None,
                 timeouts: None,
                 pricing: None,
             };
@@ -2389,6 +2416,7 @@ mod tests {
             anthropic_base_url: None,
             headers: None,
             model_map: None,
+            models: None,
             timeouts: None,
             pricing: None,
         };

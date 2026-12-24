@@ -97,6 +97,7 @@ pub fn build_config(env: &E2eEnv, config_path: &Path) -> Config {
             anthropic_base_url: upstream.anthropic_base_url.clone(),
             headers: upstream.headers.clone(),
             model_map: upstream.model_map.clone(),
+            models: None,
             timeouts: upstream.timeouts.clone(),
             pricing: None,
         })

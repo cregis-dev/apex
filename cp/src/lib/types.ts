@@ -315,6 +315,8 @@ export interface AdminChannel {
   anthropic_base_url: string | null
   /** Requested model name -> upstream model name. Exact match; null when unset. */
   model_map: Record<string, string> | null
+  /** Explicit list of models supported by this channel, or null when unset. */
+  models: string[] | null
   /** Name of the pricing rule this channel bills under, or null (untracked). */
   pricing: string | null
 }
@@ -327,8 +329,29 @@ export interface CreateChannelRequest {
   anthropic_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
+  models?: string[] | null
   /** Pricing rule name, or null/omitted for untracked. */
   pricing?: string | null
+}
+
+/** Body of `POST /admin/channel-models` — fetch models from upstream `/models`. */
+export interface ChannelModelsRequest {
+  /** Existing channel whose stored key/headers fill in omitted fields. */
+  name?: string
+  provider_type: ProviderType
+  base_url: string
+  /** Omit to use the stored key of `name`. */
+  api_key?: string
+}
+
+export interface ChannelModelsResponse {
+  ok: boolean
+  models: string[]
+  status?: number
+  latency_ms?: number
+  url?: string
+  message: string
+  detail?: string
 }
 
 /** Body of `POST /admin/channel-test` — unsaved form values. */
@@ -375,6 +398,8 @@ export interface UpdateChannelRequest {
   anthropic_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
+  /** Omit to keep current; null or [] clears the list. */
+  models?: string[] | null
   /** Omit to keep current; empty string clears it (untracked); a name sets it. */
   pricing?: string | null
 }
@@ -499,9 +524,9 @@ export interface AdminTeam {
   enabled: boolean
   policy: TeamPolicy
   /**
-   * Only present on the create response — the *unmasked* full api_key,
-   * shown to the operator once. List/update/delete responses never include
-   * the key; fetch the masked form from GET /admin/teams/api_keys.
+   * Present on create and api_key reset responses — the *unmasked* full
+   * api_key. List/update/delete responses never include the key; fetch the
+   * masked form from GET /admin/teams/api_keys.
    */
   api_key?: string
   api_key_revealed?: boolean
