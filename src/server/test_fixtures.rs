@@ -164,6 +164,9 @@ pub(crate) fn create_test_config() -> Config {
         retention: Default::default(),
         pricing: None,
         profiling: None,
+        limit_policies: vec![],
+        group_limit_policies: Default::default(),
+        default_limit_policy: None,
         channels: Arc::new(vec![
             crate::config::Channel {
                 name: "test-channel".to_string(),

@@ -26,13 +26,53 @@ pub struct Database {
 #[derive(Debug, Clone, Default)]
 pub struct UsageRecordQuery {
     pub team_id: Option<String>,
+    pub team_ids: Option<Vec<String>>,
     pub router: Option<String>,
     pub channel: Option<String>,
     pub model: Option<String>,
     pub status: Option<String>,
     pub client: Option<String>,
+    pub session_key: Option<String>,
     pub start_time: Option<String>,
     pub end_time: Option<String>,
+}
+
+/// Optional streaming/protocol telemetry captured alongside a usage record.
+#[derive(Debug, Clone)]
+pub struct UsageTelemetry {
+    pub is_stream: bool,
+    pub ttft_ms: Option<f64>,
+    pub total_latency_ms: Option<f64>,
+    pub upstream_model: Option<String>,
+    pub protocol: Option<String>,
+    pub endpoint: Option<String>,
+    pub attempt_count: i64,
+}
+
+impl Default for UsageTelemetry {
+    fn default() -> Self {
+        Self {
+            is_stream: false,
+            ttft_ms: None,
+            total_latency_ms: None,
+            upstream_model: None,
+            protocol: None,
+            endpoint: None,
+            attempt_count: 1,
+        }
+    }
+}
+
+/// Per-(channel, model) token totals returned by
+/// [`Database::get_channel_model_token_totals`].
+#[derive(Debug, Clone)]
+pub struct ChannelModelTokenTotals {
+    pub channel: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
 }
 
 impl Database {
@@ -109,7 +149,14 @@ impl Database {
                 client TEXT,
                 user_agent TEXT,
                 cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                cache_write_tokens INTEGER NOT NULL DEFAULT 0
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                is_stream INTEGER NOT NULL DEFAULT 0,
+                ttft_ms REAL,
+                total_latency_ms REAL,
+                upstream_model TEXT,
+                protocol TEXT,
+                endpoint TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_records(timestamp);
@@ -248,6 +295,11 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_usage_req_hash ON usage_records(team_id, req_hash)",
             [],
         );
+        // Serves per-team daily/monthly quota seeding and usage checks.
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_team_timestamp ON usage_records(team_id, timestamp)",
+            [],
+        );
         // Conversation fingerprint (blake3 of the stable prefix: `system` + first
         // message) — the same key session affinity routes on, recorded for every
         // request so multi-turn conversations can be grouped after the fact. NULL
@@ -256,6 +308,23 @@ impl Database {
         // Serves per-team session grouping / lookup by conversation.
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_usage_session_key ON usage_records(team_id, session_key)",
+            [],
+        );
+        // Streaming / protocol telemetry columns (P2 analytics).
+        let _ = conn.execute(
+            "ALTER TABLE usage_records ADD COLUMN is_stream INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN ttft_ms REAL", []);
+        let _ = conn.execute(
+            "ALTER TABLE usage_records ADD COLUMN total_latency_ms REAL",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN upstream_model TEXT", []);
+        let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN protocol TEXT", []);
+        let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN endpoint TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE usage_records ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1",
             [],
         );
 
@@ -466,6 +535,7 @@ impl Database {
         Ok(rows)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn log_usage(
         &self,
@@ -491,13 +561,67 @@ impl Database {
         req_hash: Option<&str>,
         session_key: Option<&str>,
     ) {
+        self.log_usage_with_telemetry(
+            request_id,
+            team_id,
+            router,
+            matched_rule,
+            channel,
+            model,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            fallback_triggered,
+            status,
+            status_code,
+            error_message,
+            provider_trace_id,
+            provider_error_body,
+            client,
+            user_agent,
+            cache_read_tokens,
+            cache_write_tokens,
+            req_hash,
+            session_key,
+            &UsageTelemetry::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_usage_with_telemetry(
+        &self,
+        request_id: Option<&str>,
+        team_id: &str,
+        router: &str,
+        matched_rule: Option<&str>,
+        channel: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        latency_ms: Option<f64>,
+        fallback_triggered: bool,
+        status: &str,
+        status_code: Option<i64>,
+        error_message: Option<&str>,
+        provider_trace_id: Option<&str>,
+        provider_error_body: Option<&str>,
+        client: Option<&str>,
+        user_agent: Option<&str>,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        req_hash: Option<&str>,
+        session_key: Option<&str>,
+        telemetry: &UsageTelemetry,
+    ) {
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let model_lower = model.to_lowercase();
+        let upstream_model = telemetry.upstream_model.as_deref().map(str::to_lowercase);
+        let attempt_count = telemetry.attempt_count.max(1);
 
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
-                "INSERT INTO usage_records (timestamp, request_id, team_id, router, matched_rule, channel, model, input_tokens, output_tokens, latency_ms, fallback_triggered, status, status_code, error_message, provider_trace_id, provider_error_body, client, user_agent, cache_read_tokens, cache_write_tokens, req_hash, session_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                "INSERT INTO usage_records (timestamp, request_id, team_id, router, matched_rule, channel, model, input_tokens, output_tokens, latency_ms, fallback_triggered, status, status_code, error_message, provider_trace_id, provider_error_body, client, user_agent, cache_read_tokens, cache_write_tokens, req_hash, session_key, is_stream, ttft_ms, total_latency_ms, upstream_model, protocol, endpoint, attempt_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
                 params![
                     timestamp,
                     request_id,
@@ -521,6 +645,13 @@ impl Database {
                     cache_write_tokens,
                     req_hash,
                     session_key,
+                    if telemetry.is_stream { 1 } else { 0 },
+                    telemetry.ttft_ms,
+                    telemetry.total_latency_ms,
+                    upstream_model,
+                    telemetry.protocol.as_deref(),
+                    telemetry.endpoint.as_deref(),
+                    attempt_count,
                 ],
             );
         }
@@ -652,7 +783,7 @@ impl Database {
 
     /// Column list for `usage_records` reads, kept in lock-step with
     /// [`Self::map_usage_record`]'s positional `row.get(N)` indices.
-    const USAGE_RECORD_COLUMNS: &'static str = "id, timestamp, request_id, team_id, router, matched_rule, channel, model, input_tokens, output_tokens, latency_ms, fallback_triggered, status, status_code, error_message, provider_trace_id, provider_error_body, client, user_agent, cache_read_tokens, cache_write_tokens, req_hash, session_key";
+    const USAGE_RECORD_COLUMNS: &'static str = "id, timestamp, request_id, team_id, router, matched_rule, channel, model, input_tokens, output_tokens, latency_ms, fallback_triggered, status, status_code, error_message, provider_trace_id, provider_error_body, client, user_agent, cache_read_tokens, cache_write_tokens, req_hash, session_key, is_stream, ttft_ms, total_latency_ms, upstream_model, protocol, endpoint, attempt_count";
 
     /// Map one `usage_records` row (selected via [`Self::USAGE_RECORD_COLUMNS`])
     /// into a [`UsageRecord`]. Single source of truth for column ordering.
@@ -683,7 +814,64 @@ impl Database {
             cache_write_tokens: row.get(20)?,
             req_hash: row.get(21)?,
             session_key: row.get(22)?,
+            is_stream: row.get::<_, i64>(23).unwrap_or(0) > 0,
+            ttft_ms: row.get(24)?,
+            total_latency_ms: row.get(25)?,
+            upstream_model: row.get(26)?,
+            protocol: row.get(27)?,
+            endpoint: row.get(28)?,
+            attempt_count: row.get::<_, i64>(29).unwrap_or(1).max(1),
         })
+    }
+
+    pub fn get_usage_record_by_id(&self, id: i64) -> Result<Option<UsageRecord>> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let sql = format!(
+            "SELECT {} FROM usage_records WHERE id = ?1",
+            Self::USAGE_RECORD_COLUMNS
+        );
+        let row = conn
+            .query_row(&sql, params![id], Self::map_usage_record)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_channel_model_token_totals(
+        &self,
+        query: &UsageRecordQuery,
+    ) -> Result<Vec<ChannelModelTokenTotals>> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let (where_clause, params_vec) = Self::build_usage_record_filters(query, false);
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+        let sql = format!(
+            "SELECT channel, model, \
+                    COALESCE(SUM(MAX(input_tokens, 0)), 0), \
+                    COALESCE(SUM(MAX(output_tokens, 0)), 0), \
+                    COALESCE(SUM(MAX(cache_read_tokens, 0)), 0), \
+                    COALESCE(SUM(MAX(cache_write_tokens, 0)), 0) \
+             FROM usage_records WHERE 1=1{where_clause} \
+             GROUP BY channel, model"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok(ChannelModelTokenTotals {
+                    channel: row.get(0)?,
+                    model: row.get(1)?,
+                    input_tokens: row.get(2)?,
+                    output_tokens: row.get(3)?,
+                    cache_read_tokens: row.get(4)?,
+                    cache_write_tokens: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -705,11 +893,13 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let query = UsageRecordQuery {
             team_id: team_id.map(str::to_owned),
+            team_ids: None,
             router: router.map(str::to_owned),
             channel: channel.map(str::to_owned),
             model: model.map(str::to_owned),
             status: status.map(str::to_owned),
             client: None,
+            session_key: None,
             start_time: start_date.map(str::to_owned),
             end_time: end_date.map(str::to_owned),
         };
@@ -891,7 +1081,7 @@ impl Database {
             &format!(
                 "SELECT \
                    COUNT(*), \
-                   COALESCE(SUM(max(input_tokens, 0) + max(output_tokens, 0)), 0), \
+                   COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0) + MAX(cache_read_tokens, 0) + MAX(cache_write_tokens, 0)), 0), \
                    COALESCE(SUM(CASE WHEN status IN ('error', 'fallback_error') THEN 1 ELSE 0 END), 0), \
                    COALESCE(AVG(latency_ms), 0) \
                  FROM usage_records WHERE 1=1{where_clause}"
@@ -907,6 +1097,237 @@ impl Database {
             },
         )?;
         Ok(agg)
+    }
+
+    /// Count successful requests and input+output tokens for a single team
+    /// since `since_timestamp` (`%Y-%m-%d %H:%M:%S` local time).
+    pub fn get_team_period_usage(&self, team_id: &str, since_timestamp: &str) -> Result<(u64, u64)> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let (reqs, toks): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0)), 0) \
+             FROM usage_records \
+             WHERE team_id = ?1 AND timestamp >= ?2 AND status NOT IN ('error', 'fallback_error')",
+            params![team_id, since_timestamp],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((reqs.max(0) as u64, toks.max(0) as u64))
+    }
+
+    /// Return day-to-date and month-to-date usage for every active team.
+    pub fn get_all_teams_period_usage(
+        &self,
+        day_start: &str,
+        month_start: &str,
+    ) -> Result<std::collections::HashMap<String, TeamPeriodUsage>> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let mut out: std::collections::HashMap<String, TeamPeriodUsage> =
+            std::collections::HashMap::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT team_id, COUNT(*), COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0)), 0) \
+                 FROM usage_records \
+                 WHERE timestamp >= ?1 AND status NOT IN ('error', 'fallback_error') \
+                 GROUP BY team_id",
+            )?;
+            let rows = stmt.query_map(params![month_start], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            for row in rows {
+                let (team_id, reqs, toks) = row?;
+                let entry = out.entry(team_id).or_default();
+                entry.month_requests = reqs;
+                entry.month_tokens = toks;
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT team_id, COUNT(*), COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0)), 0) \
+                 FROM usage_records \
+                 WHERE timestamp >= ?1 AND status NOT IN ('error', 'fallback_error') \
+                 GROUP BY team_id",
+            )?;
+            let rows = stmt.query_map(params![day_start], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            for row in rows {
+                let (team_id, reqs, toks) = row?;
+                let entry = out.entry(team_id).or_default();
+                entry.day_requests = reqs;
+                entry.day_tokens = toks;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Dry-run a candidate limit policy against historical usage over the past
+    /// `days` days (default 7, clamped to 1..=90).
+    pub fn simulate_limit_policy(
+        &self,
+        limits: &crate::config::EffectiveLimit,
+        team_filter: Option<&[String]>,
+        days: u32,
+    ) -> Result<LimitSimulationResult> {
+        let window_days = days.clamp(1, 90);
+        let since = (chrono::Local::now() - chrono::Duration::days(window_days as i64))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let allowed_set: Option<std::collections::HashSet<&str>> =
+            team_filter.map(|list| list.iter().map(String::as_str).collect());
+
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        let mut per_user: std::collections::HashMap<String, SimulationUserHit> =
+            std::collections::HashMap::new();
+        let mut rpm_hit_minutes = 0u64;
+        let mut tpm_hit_minutes = 0u64;
+        let mut rpd_hit_days = 0u64;
+        let mut tpd_hit_days = 0u64;
+
+        // Minute buckets
+        {
+            let mut stmt = conn.prepare(
+                "SELECT team_id, substr(timestamp, 1, 16) AS m, COUNT(*), \
+                        COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0)), 0) \
+                 FROM usage_records \
+                 WHERE timestamp >= ?1 AND status NOT IN ('error', 'fallback_error') \
+                 GROUP BY team_id, m",
+            )?;
+            let rows = stmt.query_map(params![since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })?;
+            for row in rows {
+                let (team_id, rpm, tpm) = row?;
+                if let Some(ref set) = allowed_set
+                    && !set.contains(team_id.as_str())
+                {
+                    continue;
+                }
+                let hit = per_user.entry(team_id.clone()).or_insert_with(|| SimulationUserHit {
+                    team_id,
+                    ..SimulationUserHit::default()
+                });
+                hit.peak_rpm = hit.peak_rpm.max(rpm);
+                hit.peak_tpm = hit.peak_tpm.max(tpm);
+                if limits.rpm.is_some_and(|l| rpm > l as u64) {
+                    rpm_hit_minutes += 1;
+                }
+                if limits.tpm.is_some_and(|l| tpm > l as u64) {
+                    tpm_hit_minutes += 1;
+                }
+            }
+        }
+
+        // Day buckets
+        {
+            let mut stmt = conn.prepare(
+                "SELECT team_id, substr(timestamp, 1, 10) AS d, COUNT(*), \
+                        COALESCE(SUM(MAX(input_tokens, 0) + MAX(output_tokens, 0)), 0) \
+                 FROM usage_records \
+                 WHERE timestamp >= ?1 AND status NOT IN ('error', 'fallback_error') \
+                 GROUP BY team_id, d",
+            )?;
+            let rows = stmt.query_map(params![since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })?;
+            for row in rows {
+                let (team_id, rpd, tpd) = row?;
+                if let Some(ref set) = allowed_set
+                    && !set.contains(team_id.as_str())
+                {
+                    continue;
+                }
+                let hit = per_user.entry(team_id.clone()).or_insert_with(|| SimulationUserHit {
+                    team_id,
+                    ..SimulationUserHit::default()
+                });
+                hit.peak_rpd = hit.peak_rpd.max(rpd);
+                hit.peak_tpd = hit.peak_tpd.max(tpd);
+                hit.total_requests_7d = hit.total_requests_7d.saturating_add(rpd);
+                hit.total_tokens_7d = hit.total_tokens_7d.saturating_add(tpd);
+                if limits.rpd.is_some_and(|l| rpd > l) {
+                    rpd_hit_days += 1;
+                }
+                if limits.tpd.is_some_and(|l| tpd > l) {
+                    tpd_hit_days += 1;
+                }
+            }
+        }
+
+        let evaluated_users = per_user.len();
+        let mut affected_users: Vec<SimulationUserHit> = Vec::new();
+        for mut user in per_user.into_values() {
+            if limits.rpm.is_some_and(|l| user.peak_rpm > l as u64) {
+                user.exceeded_dimensions.push("rpm");
+            }
+            if limits.tpm.is_some_and(|l| user.peak_tpm > l as u64) {
+                user.exceeded_dimensions.push("tpm");
+            }
+            if limits.rpd.is_some_and(|l| user.peak_rpd > l) {
+                user.exceeded_dimensions.push("rpd");
+            }
+            if limits.tpd.is_some_and(|l| user.peak_tpd > l) {
+                user.exceeded_dimensions.push("tpd");
+            }
+            let projected_reqs = user.total_requests_7d.saturating_mul(30) / window_days as u64;
+            let projected_toks = user.total_tokens_7d.saturating_mul(30) / window_days as u64;
+            if limits.rpmo.is_some_and(|l| projected_reqs > l) {
+                user.exceeded_dimensions.push("rpmo");
+            }
+            if limits.tpmo.is_some_and(|l| projected_toks > l) {
+                user.exceeded_dimensions.push("tpmo");
+            }
+            if !user.exceeded_dimensions.is_empty() {
+                affected_users.push(user);
+            }
+        }
+
+        affected_users.sort_by(|a, b| {
+            b.exceeded_dimensions
+                .len()
+                .cmp(&a.exceeded_dimensions.len())
+                .then_with(|| b.total_tokens_7d.cmp(&a.total_tokens_7d))
+        });
+        let affected_users_count = affected_users.len();
+        affected_users.truncate(50);
+
+        Ok(LimitSimulationResult {
+            window_days,
+            evaluated_users,
+            affected_users_count,
+            rpm_hit_minutes,
+            tpm_hit_minutes,
+            rpd_hit_days,
+            tpd_hit_days,
+            affected_users,
+        })
     }
 
     /// Distinct filter values present in a window, for the dashboard's filter
@@ -956,6 +1377,17 @@ impl Database {
             where_clause.push_str(" AND team_id = ?");
             params_vec.push(Box::new(team_id.to_string()));
         }
+        if let Some(team_ids) = query.team_ids.as_deref() {
+            if team_ids.is_empty() {
+                where_clause.push_str(" AND 1=0");
+            } else {
+                let placeholders = vec!["?"; team_ids.len()].join(", ");
+                where_clause.push_str(&format!(" AND team_id IN ({placeholders})"));
+                for id in team_ids {
+                    params_vec.push(Box::new(id.clone()));
+                }
+            }
+        }
         if let Some(router) = query.router.as_deref() {
             where_clause.push_str(" AND router = ?");
             params_vec.push(Box::new(router.to_string()));
@@ -971,6 +1403,10 @@ impl Database {
         if let Some(client) = query.client.as_deref() {
             where_clause.push_str(" AND client = ?");
             params_vec.push(Box::new(client.to_string()));
+        }
+        if let Some(session_key) = query.session_key.as_deref() {
+            where_clause.push_str(" AND session_key = ?");
+            params_vec.push(Box::new(session_key.to_string()));
         }
         if let Some(status) = query.status.as_deref() {
             match status {
@@ -1381,6 +1817,19 @@ pub struct UsageRecord {
     /// `None` when the body carries no conversation array (or predates this).
     #[serde(default)]
     pub session_key: Option<String>,
+    #[serde(default)]
+    pub is_stream: bool,
+    #[serde(default)]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub total_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub upstream_model: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub attempt_count: i64,
 }
 
 /// One aggregated hourly rollup bucket for a `(member, model, channel)`.
@@ -1421,6 +1870,38 @@ pub struct UsageAggregate {
     pub total_tokens: i64,
     pub error_count: i64,
     pub avg_latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct TeamPeriodUsage {
+    pub day_requests: u64,
+    pub day_tokens: u64,
+    pub month_requests: u64,
+    pub month_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SimulationUserHit {
+    pub team_id: String,
+    pub peak_rpm: u64,
+    pub peak_tpm: u64,
+    pub peak_rpd: u64,
+    pub peak_tpd: u64,
+    pub total_requests_7d: u64,
+    pub total_tokens_7d: u64,
+    pub exceeded_dimensions: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LimitSimulationResult {
+    pub window_days: u32,
+    pub evaluated_users: usize,
+    pub affected_users_count: usize,
+    pub rpm_hit_minutes: u64,
+    pub tpm_hit_minutes: u64,
+    pub rpd_hit_days: u64,
+    pub tpd_hit_days: u64,
+    pub affected_users: Vec<SimulationUserHit>,
 }
 
 /// Distinct filter values from [`Database::get_filter_options`].
@@ -1984,5 +2465,205 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].request_id.as_deref(), Some("req-newer-id"));
         assert_eq!(records[1].request_id.as_deref(), Some("req-older-id"));
+    }
+
+    #[test]
+    fn period_usage_and_simulation_queries_work() {
+        let dir = tempdir().expect("create temp dir");
+        let db = Database::new(Some(dir.path().to_string_lossy().into_owned())).expect("create db");
+        let now = chrono::Local::now();
+        let ts_today_1 = now.format("%Y-%m-%d 10:00:00").to_string();
+        let ts_today_2 = now.format("%Y-%m-%d 10:00:30").to_string();
+        let ts_today_err = now.format("%Y-%m-%d 10:01:00").to_string();
+        let day_start = now.format("%Y-%m-%d 00:00:00").to_string();
+        let month_start = now.format("%Y-%m-01 00:00:00").to_string();
+
+        {
+            let conn = db.conn.lock().expect("lock db");
+            for (ts, team, inp, outp, status) in [
+                (&ts_today_1, "alice", 1000, 200, "success"),
+                (&ts_today_2, "alice", 1500, 300, "success"),
+                (&ts_today_err, "alice", 9999, 9999, "error"),
+                (&ts_today_1, "bob", 100, 50, "success"),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage_records (timestamp, team_id, router, channel, model, input_tokens, output_tokens, status)
+                     VALUES (?1, ?2, 'r1', 'c1', 'm1', ?3, ?4, ?5)",
+                    params![ts, team, inp, outp, status],
+                )
+                .unwrap();
+            }
+        }
+
+        // Error rows are excluded from quota totals.
+        let (reqs, toks) = db.get_team_period_usage("alice", &day_start).unwrap();
+        assert_eq!(reqs, 2);
+        assert_eq!(toks, 3000);
+
+        let all = db
+            .get_all_teams_period_usage(&day_start, &month_start)
+            .unwrap();
+        assert_eq!(all["alice"].day_requests, 2);
+        assert_eq!(all["alice"].day_tokens, 3000);
+        assert_eq!(all["alice"].month_requests, 2);
+        assert_eq!(all["bob"].day_requests, 1);
+        assert_eq!(all["bob"].day_tokens, 150);
+
+        let limits = crate::config::EffectiveLimit {
+            source: "custom",
+            rpm: Some(1),
+            tpm: Some(2000),
+            rpd: Some(1),
+            tpd: Some(1000),
+            ..Default::default()
+        };
+        let sim = db.simulate_limit_policy(&limits, None, 7).unwrap();
+        assert_eq!(sim.evaluated_users, 2);
+        assert_eq!(sim.affected_users_count, 1);
+        assert_eq!(sim.affected_users[0].team_id, "alice");
+        assert_eq!(sim.rpm_hit_minutes, 1);
+        assert_eq!(sim.tpm_hit_minutes, 1);
+        assert_eq!(sim.rpd_hit_days, 1);
+        assert_eq!(sim.tpd_hit_days, 1);
+
+        let filtered = db
+            .simulate_limit_policy(&limits, Some(&["bob".to_string()]), 7)
+            .unwrap();
+        assert_eq!(filtered.evaluated_users, 1);
+        assert_eq!(filtered.affected_users_count, 0);
+    }
+
+    #[test]
+    fn telemetry_fields_round_trip_and_group_session_filters_work() {
+        let dir = tempdir().expect("create temp dir");
+        let db = Database::new(Some(dir.path().to_string_lossy().into_owned())).expect("create db");
+
+        let telemetry = super::UsageTelemetry {
+            is_stream: true,
+            ttft_ms: Some(245.5),
+            total_latency_ms: Some(1820.0),
+            upstream_model: Some("DeepSeek-V4.1-Flash".to_string()),
+            protocol: Some("anthropic".to_string()),
+            endpoint: Some("POST /v1/messages".to_string()),
+            attempt_count: 2,
+        };
+        db.log_usage_with_telemetry(
+            Some("req-tel-1"),
+            "alice",
+            "deepseek",
+            Some("deepseek-*"),
+            "tencent-cloud",
+            "deepseek-flash",
+            1000,
+            250,
+            Some(95.0),
+            true,
+            "fallback",
+            Some(200),
+            None,
+            Some("trace-1"),
+            None,
+            Some("Claude Code"),
+            Some("claude-cli/2.1"),
+            4000,
+            0,
+            None,
+            Some("sess-abc"),
+            &telemetry,
+        );
+        db.log_usage(
+            Some("req-tel-2"),
+            "bob",
+            "deepseek",
+            Some("*"),
+            "z.ai",
+            "glm-5.4",
+            100,
+            50,
+            Some(120.0),
+            false,
+            "success",
+            Some(200),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            None,
+            Some("sess-xyz"),
+        );
+
+        let all = db
+            .get_usage_records_for_analytics(&UsageRecordQuery::default())
+            .unwrap();
+        let rec_id = all
+            .iter()
+            .find(|r| r.request_id.as_deref() == Some("req-tel-1"))
+            .unwrap()
+            .id;
+
+        let fetched = db.get_usage_record_by_id(rec_id).unwrap().unwrap();
+        assert!(fetched.is_stream);
+        assert_eq!(fetched.ttft_ms, Some(245.5));
+        assert_eq!(fetched.total_latency_ms, Some(1820.0));
+        assert_eq!(
+            fetched.upstream_model.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(fetched.protocol.as_deref(), Some("anthropic"));
+        assert_eq!(fetched.endpoint.as_deref(), Some("POST /v1/messages"));
+        assert_eq!(fetched.attempt_count, 2);
+
+        // team_ids filter
+        let by_group = db
+            .get_usage_records_for_analytics(&UsageRecordQuery {
+                team_ids: Some(vec!["alice".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_group.len(), 1);
+        assert_eq!(by_group[0].team_id, "alice");
+
+        // empty team_ids matches nothing
+        let empty_group = db
+            .get_usage_records_for_analytics(&UsageRecordQuery {
+                team_ids: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(empty_group.is_empty());
+
+        // session_key filter
+        let by_session = db
+            .get_usage_records_for_analytics(&UsageRecordQuery {
+                session_key: Some("sess-abc".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_session.len(), 1);
+        assert_eq!(by_session[0].request_id.as_deref(), Some("req-tel-1"));
+
+        // aggregate includes cache tokens
+        let agg = db
+            .get_usage_aggregate(&UsageRecordQuery {
+                team_id: Some("alice".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(agg.total_tokens, 5250);
+
+        // channel/model token totals
+        let totals = db
+            .get_channel_model_token_totals(&UsageRecordQuery::default())
+            .unwrap();
+        let alice_row = totals
+            .iter()
+            .find(|t| t.channel == "tencent-cloud" && t.model == "deepseek-flash")
+            .unwrap();
+        assert_eq!(alice_row.input_tokens, 1000);
+        assert_eq!(alice_row.output_tokens, 250);
+        assert_eq!(alice_row.cache_read_tokens, 4000);
     }
 }

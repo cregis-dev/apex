@@ -7,6 +7,8 @@ import type {
   CreateChannelRequest, UpdateChannelRequest, ChannelTestRequest, ChannelTestResult,
   ChannelModelsRequest, ChannelModelsResponse,
   CreateRouterRequest, UpdateRouterRequest,
+  LimitPolicy, LimitPoliciesResponse, LimitBindingsUpdate,
+  LimitSimulationRequest, LimitSimulationResult,
   CpInfo, PricingConfig, LogEntry,
   AuthStatus, AdminMe, AdminUserRow, AdminInviteRow, CreatedInvite, PasskeyRow,
   CeremonyStart, AdminRole,
@@ -83,6 +85,9 @@ export const api = {
   records: (params: RecordsParams = {}) =>
     req<RecordsResponse>('GET', `/api/dashboard/records${qs(params as Record<string, string | number | undefined>)}`),
 
+  record: (id: number) =>
+    req<import('./types.ts').UsageRecord>('GET', `/api/dashboard/records/${id}`),
+
   channels: () =>
     req<AdminListResponse<AdminChannel>>('GET', '/admin/channels'),
 
@@ -141,6 +146,33 @@ export const api = {
 
   deleteTeam: (id: string) =>
     req<{ deleted: string }>('DELETE', `/admin/teams/${encodeURIComponent(id)}`),
+
+  // --- limit policies ---
+
+  limitPolicies: () =>
+    req<LimitPoliciesResponse>('GET', '/admin/limit-policies'),
+
+  createLimitPolicy: (body: LimitPolicy) =>
+    req<LimitPolicy>('POST', '/admin/limit-policies', body),
+
+  updateLimitPolicy: (name: string, body: Partial<Omit<LimitPolicy, 'name'>>) =>
+    req<LimitPolicy>('PATCH', `/admin/limit-policies/${encodeURIComponent(name)}`, body),
+
+  deleteLimitPolicy: (name: string) =>
+    req<{ deleted: string }>('DELETE', `/admin/limit-policies/${encodeURIComponent(name)}`),
+
+  updateLimitBindings: (body: LimitBindingsUpdate) =>
+    req<{ default_policy: string | null; group_bindings: Record<string, string> }>(
+      'PUT',
+      '/admin/limit-policies/bindings',
+      body,
+    ),
+
+  initLimitPolicyTemplates: () =>
+    req<{ added: string[]; policies: LimitPolicy[] }>('POST', '/admin/limit-policies/init-templates', {}),
+
+  simulateLimitPolicy: (body: LimitSimulationRequest) =>
+    req<LimitSimulationResult>('POST', '/admin/limit-policies/simulate', body),
 
   cpInfo: () =>
     req<CpInfo>('GET', '/api/cp/info'),

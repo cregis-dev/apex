@@ -7,6 +7,7 @@ mod admins;
 mod api_keys;
 mod channel_test;
 mod channels;
+mod limit_policies;
 mod routers;
 mod teams;
 
@@ -23,6 +24,12 @@ pub(super) use channel_test::{handle_admin_channel_models, handle_admin_channel_
 pub(super) use channels::{
     handle_admin_channels, handle_admin_create_channel, handle_admin_delete_channel,
     handle_admin_update_channel,
+};
+pub(super) use limit_policies::{
+    handle_admin_create_limit_policy, handle_admin_delete_limit_policy,
+    handle_admin_init_limit_templates, handle_admin_list_limit_policies,
+    handle_admin_simulate_limit_policy, handle_admin_update_limit_bindings,
+    handle_admin_update_limit_policy,
 };
 pub(super) use routers::{
     handle_admin_create_router, handle_admin_delete_router, handle_admin_routers,

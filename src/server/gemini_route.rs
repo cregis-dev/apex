@@ -98,6 +98,7 @@ pub(super) fn gemini_native_resource_router_is_deterministic(
         crate::config::TeamPolicy {
             allowed_routers: Vec::new(),
             allowed_models: Some(rule.match_spec.models.clone()),
+            limit_policy: None,
             rate_limit: None,
         }
         .is_model_allowed(model)

@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import Icon from '../components/Icon.tsx'
-import Drawer from '../components/Drawer.tsx'
+import PageHeader from '../components/PageHeader.tsx'
+import RequestDetailDrawer from '../components/RequestDetailDrawer.tsx'
 import { api } from '../lib/api.ts'
+import { useTheme } from '../lib/theme.tsx'
 import type { UsageRecord } from '../lib/types.ts'
 
 const MAX_ROWS = 200
@@ -39,16 +41,18 @@ function sessionHue(key: string) {
 }
 
 function SessionChip({ sessionKey }: { sessionKey: string | null }) {
+  const { theme } = useTheme()
   if (!sessionKey) return <span style={{ color: 'var(--muted-2)' }}>—</span>
   const hue = sessionHue(sessionKey)
+  const isDark = theme === 'dark'
   return (
     <span
       title={`Session ${sessionKey}`}
       style={{
         fontFamily: 'var(--font-mono)', fontSize: 11,
         padding: '1px 6px', borderRadius: 999,
-        color: `oklch(0.45 0.11 ${hue})`,
-        background: `oklch(0.95 0.035 ${hue})`,
+        color: isDark ? `oklch(0.78 0.11 ${hue})` : `oklch(0.45 0.11 ${hue})`,
+        background: isDark ? `oklch(0.26 0.045 ${hue})` : `oklch(0.95 0.035 ${hue})`,
       }}
     >
       {sessionKey.slice(0, 6)}
@@ -81,85 +85,6 @@ function RequestIdCell({ id }: { id: string | null }) {
   )
 }
 
-function RecordDetail({ record, group, onClose }: { record: UsageRecord; group?: string; onClose: () => void }) {
-  const curlCmd = `curl -X POST http://localhost/v1/chat/completions \\
-  -H "Authorization: Bearer <team-key>" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model": "${record.model}", "messages": [{"role": "user", "content": "..."}]}'`
-
-  return (
-    <Drawer open title="Request Detail" sub={`#${record.id}`} onClose={onClose} width={440}>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 20 }}>
-        {[
-          { label: 'Status', value: record.status_code ?? record.status, color: statusColor(record.status) },
-          { label: 'Latency', value: fmtMs(record.latency_ms), color: record.latency_ms != null && record.latency_ms > 1000 ? 'var(--warn)' : undefined },
-          { label: 'Tokens', value: fmt(record.input_tokens + record.output_tokens) },
-          { label: 'Route', value: record.router },
-        ].map((m) => (
-          <div key={m.label} className="card" style={{ padding: '10px 14px' }}>
-            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>{m.label}</div>
-            <div style={{ fontWeight: 600, fontSize: 15, color: m.color }}>{String(m.value)}</div>
-          </div>
-        ))}
-      </div>
-
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)', marginBottom: 6 }}>Request</div>
-        <pre style={{
-          background: 'var(--ink)', color: '#e8e0d8',
-          borderRadius: 'var(--r-sm)', padding: '10px 12px',
-          fontSize: 11, fontFamily: 'var(--font-mono)',
-          whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0, overflowX: 'auto',
-        }}>
-          POST /v1/chat/completions{'\n'}
-          model: {record.model}{'\n'}
-          user: {record.team_id}{'\n'}
-          {group ? <>team: {group}{'\n'}</> : null}
-          {record.request_id ? <>request_id: {record.request_id}{'\n'}</> : null}
-          {record.client ? <>client: {record.client}{'\n'}</> : null}
-          {record.user_agent ? <>user_agent: {record.user_agent}{'\n'}</> : null}
-          {record.session_key ? <>session_key: {record.session_key}{'\n'}</> : null}
-          router: {record.router}{record.matched_rule ? ` (rule: ${record.matched_rule})` : ''}{'\n'}
-          channel: {record.final_channel || record.channel}
-          {record.fallback_triggered ? '\n↳ failed over from the primary channel' : ''}
-        </pre>
-      </div>
-
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)', marginBottom: 6 }}>Response</div>
-        <pre style={{
-          background: 'var(--surface-2)', border: '1px solid var(--border)',
-          borderRadius: 'var(--r-sm)', padding: '10px 12px',
-          fontSize: 11, fontFamily: 'var(--font-mono)',
-          whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0,
-        }}>
-          {record.status_code ?? record.status}{'\n'}
-          input_tokens: {record.input_tokens}{'\n'}
-          output_tokens: {record.output_tokens}{'\n'}
-          latency: {fmtMs(record.latency_ms)}
-          {record.error_message ? `\n\nerror: ${record.error_message}` : ''}
-        </pre>
-      </div>
-
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        <button className="btn btn-sm" onClick={() => navigator.clipboard.writeText(curlCmd)}>
-          <Icon name="copy" size={13} /> Copy cURL
-        </button>
-        <button className="btn btn-sm" style={{ color: 'var(--muted)', cursor: 'not-allowed' }} disabled title="Replay not supported">
-          <Icon name="play" size={13} /> Replay
-        </button>
-      </div>
-
-      <div style={{
-        padding: '8px 12px', background: 'var(--info-soft)',
-        borderRadius: 'var(--r-sm)', fontSize: 12, color: 'var(--info)',
-      }}>
-        Replay is not supported in this version.
-      </div>
-    </Drawer>
-  )
-}
-
 export default function LiveTailPage() {
   const [rows, setRows] = useState<UsageRecord[]>([])
   const [running, setRunning] = useState(true)
@@ -168,9 +93,10 @@ export default function LiveTailPage() {
   const [teamFilter, setTeamFilter] = useState('')
   const [modelFilter, setModelFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
+  const [sessionFilter, setSessionFilter] = useState('')
   const shownIds = useRef(new Set<number>())
   const latestId = useRef<number | null>(null)
-  const initialized = useRef(false)
+  const reqSeqRef = useRef(0)
 
   const { data: analytics } = useQuery({
     queryKey: ['analytics-filter-options', '1h'],
@@ -197,17 +123,20 @@ export default function LiveTailPage() {
   }, [teamsData])
 
   const fetchRecords = useCallback(async (initial = false) => {
+    const seq = ++reqSeqRef.current
     try {
       const filterParams: Record<string, string | number> = {}
       if (teamFilter) filterParams.team_id = teamFilter
       if (modelFilter) filterParams.model = modelFilter
       if (statusFilter) filterParams.status = statusFilter
+      if (sessionFilter) filterParams.session_key = sessionFilter
 
       const params = initial
         ? { range: '1h' as const, limit: 30, ...filterParams }
         : { range: '1h' as const, limit: 50, ...filterParams, ...(latestId.current != null ? { since_id: latestId.current } : {}) }
 
       const res = await api.records(params)
+      if (seq !== reqSeqRef.current) return
 
       const fresh = res.data.filter((r) => !shownIds.current.has(r.id))
       if (!fresh.length) return
@@ -227,22 +156,15 @@ export default function LiveTailPage() {
     } catch {
       // silently ignore poll errors
     }
-  }, [teamFilter, modelFilter, statusFilter])
+  }, [teamFilter, modelFilter, statusFilter, sessionFilter])
 
-  // Reset rows when filters change
+  // Initial load & reset rows when filters change
   useEffect(() => {
+    reqSeqRef.current += 1
     shownIds.current = new Set()
     latestId.current = null
     setRows([])
     setNewCount(0)
-    void fetchRecords(true)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [teamFilter, modelFilter, statusFilter])
-
-  // initial load
-  useEffect(() => {
-    if (initialized.current) return
-    initialized.current = true
     void fetchRecords(true)
   }, [fetchRecords])
 
@@ -296,6 +218,17 @@ export default function LiveTailPage() {
         <option value="fallback_success">Fallback success</option>
         <option value="fallback_error">Fallback error</option>
       </select>
+      {sessionFilter && (
+        <button
+          type="button"
+          className="badge badge-brand"
+          style={{ height: 24, cursor: 'pointer', fontFamily: 'var(--font-mono)' }}
+          onClick={() => setSessionFilter('')}
+          title={`Clear session filter (${sessionFilter})`}
+        >
+          session: {sessionFilter.slice(0, 6)}… ×
+        </button>
+      )}
       {newCount > 0 && !running && (
         <span style={{ fontSize: 12, color: 'var(--brand)' }}>{newCount} new</span>
       )}
@@ -316,14 +249,10 @@ export default function LiveTailPage() {
         actions={actions}
       />
       <div className="page-pad">
-        <div className="page-head" style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between' }}>
-          <div>
-            <h1 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              Live Tail {livePill}
-            </h1>
-            <p className="page-sub">Streaming requests in real time. Click any row to inspect.</p>
-          </div>
-        </div>
+        <PageHeader
+          title={<>Live Tail {livePill}</>}
+          subtitle="Streaming requests in real time. Click any row to inspect."
+        />
 
         <div className="card" style={{ maxHeight: 'calc(100vh - 220px)', overflowY: 'auto', overflowX: 'auto' }}>
           {rows.length === 0 ? (
@@ -345,8 +274,8 @@ export default function LiveTailPage() {
                   <th style={{ width: 104 }}>Client</th>
                   <th>User</th>
                   <th style={{ width: 74 }}>Session</th>
-                  <th style={{ width: 76, textAlign: 'right' }}>Latency</th>
-                  <th style={{ width: 66, textAlign: 'right' }}>Tokens</th>
+                  <th style={{ width: 92, textAlign: 'right' }}>TTFT / Tot</th>
+                  <th style={{ width: 72, textAlign: 'right' }}>Tokens</th>
                 </tr>
               </thead>
               <tbody>
@@ -358,7 +287,7 @@ export default function LiveTailPage() {
                     style={{
                       cursor: 'pointer',
                       background: selected?.id === r.id ? 'var(--brand-soft)' : undefined,
-                      animation: i < 5 && !initialized.current ? 'slide-in-row 220ms ease' : undefined,
+                      animation: i < 5 ? 'slide-in-row 220ms ease' : undefined,
                     }}
                   >
                     <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--muted)' }}>
@@ -401,11 +330,11 @@ export default function LiveTailPage() {
                       )}
                     </td>
                     <td><SessionChip sessionKey={r.session_key} /></td>
-                    <td style={{ textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 12, color: r.latency_ms != null && r.latency_ms > 1000 ? 'var(--warn)' : undefined }}>
-                      {fmtMs(r.latency_ms)}
+                    <td style={{ textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 11.5, whiteSpace: 'nowrap', color: (r.total_latency_ms ?? r.latency_ms ?? 0) > 1000 ? 'var(--warn)' : undefined }}>
+                      {r.ttft_ms != null ? `${fmtMs(r.ttft_ms)}/${fmtMs(r.total_latency_ms ?? r.latency_ms)}` : fmtMs(r.latency_ms)}
                     </td>
                     <td style={{ textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 12 }}>
-                      {fmt(r.input_tokens + r.output_tokens)}
+                      {fmt(r.input_tokens + r.output_tokens + (r.cache_read_tokens ?? 0) + (r.cache_write_tokens ?? 0))}
                     </td>
                   </tr>
                 ))}
@@ -415,7 +344,12 @@ export default function LiveTailPage() {
         </div>
       </div>
 
-      {selected && <RecordDetail record={selected} group={groupByTeam.get(selected.team_id)} onClose={() => setSelected(null)} />}
+      <RequestDetailDrawer
+        record={selected}
+        group={selected ? groupByTeam.get(selected.team_id) : undefined}
+        onClose={() => setSelected(null)}
+        onFilterSession={(sk) => setSessionFilter(sk)}
+      />
     </>
   )
 }

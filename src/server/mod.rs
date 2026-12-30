@@ -24,12 +24,14 @@ pub(crate) use admin::invite_link;
 use admin::{
     handle_admin_channel_models, handle_admin_channel_test, handle_admin_channels,
     handle_admin_channels_api_keys, handle_admin_create_channel, handle_admin_create_invite,
-    handle_admin_create_router, handle_admin_create_team, handle_admin_delete_admin,
-    handle_admin_delete_channel, handle_admin_delete_router, handle_admin_delete_team,
-    handle_admin_list_admins, handle_admin_list_invites, handle_admin_reset_team_api_key,
-    handle_admin_revoke_invite, handle_admin_routers, handle_admin_team_reveal_api_key,
-    handle_admin_teams, handle_admin_teams_api_keys, handle_admin_update_channel,
-    handle_admin_update_router, handle_admin_update_team,
+    handle_admin_create_limit_policy, handle_admin_create_router, handle_admin_create_team,
+    handle_admin_delete_admin, handle_admin_delete_channel, handle_admin_delete_limit_policy,
+    handle_admin_delete_router, handle_admin_delete_team, handle_admin_init_limit_templates,
+    handle_admin_list_admins, handle_admin_list_invites, handle_admin_list_limit_policies,
+    handle_admin_reset_team_api_key, handle_admin_revoke_invite, handle_admin_routers,
+    handle_admin_simulate_limit_policy, handle_admin_team_reveal_api_key, handle_admin_teams,
+    handle_admin_teams_api_keys, handle_admin_update_channel, handle_admin_update_limit_bindings,
+    handle_admin_update_limit_policy, handle_admin_update_router, handle_admin_update_team,
 };
 use admin_auth::{
     AdminAuthState, handle_auth_add_passkey_finish, handle_auth_add_passkey_start,
@@ -44,7 +46,10 @@ use cp::{
     handle_admin_get_pricing, handle_admin_put_pricing, handle_cp_info, handle_cp_logs_stream,
     handle_cp_provider_templates,
 };
-use dashboard::{dashboard_analytics_api_handler, dashboard_records_api_handler};
+use dashboard::{
+    dashboard_analytics_api_handler, dashboard_record_detail_api_handler,
+    dashboard_records_api_handler,
+};
 pub(crate) use errors::protocol_error_response;
 pub(crate) use gemini_route::validate_gemini_native_route;
 use proxy::{handle_anthropic, handle_gemini_native, handle_models, handle_openai};
@@ -491,6 +496,27 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(handle_admin_get_pricing).put(handle_admin_put_pricing),
         )
         .route(
+            "/admin/limit-policies",
+            get(handle_admin_list_limit_policies).post(handle_admin_create_limit_policy),
+        )
+        // Static routes must precede the `:name` param route below.
+        .route(
+            "/admin/limit-policies/bindings",
+            axum::routing::put(handle_admin_update_limit_bindings),
+        )
+        .route(
+            "/admin/limit-policies/init-templates",
+            post(handle_admin_init_limit_templates),
+        )
+        .route(
+            "/admin/limit-policies/simulate",
+            post(handle_admin_simulate_limit_policy),
+        )
+        .route(
+            "/admin/limit-policies/:name",
+            patch(handle_admin_update_limit_policy).delete(handle_admin_delete_limit_policy),
+        )
+        .route(
             "/api/cp/provider-templates",
             get(handle_cp_provider_templates),
         )
@@ -566,6 +592,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                     get(dashboard_analytics_api_handler),
                 )
                 .route("/api/dashboard/records", get(dashboard_records_api_handler))
+                .route(
+                    "/api/dashboard/records/:id",
+                    get(dashboard_record_detail_api_handler),
+                )
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     global_auth,
@@ -675,7 +705,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                             router_name = tracing::field::Empty,
                             channel_name = tracing::field::Empty,
                             method = %request.method(),
-                            uri = %request.uri(),
+                            uri = %crate::utils::redact_uri_query(request.uri()),
                             version = ?request.version()
                         )
                     })

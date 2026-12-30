@@ -27,26 +27,7 @@ pub(crate) async fn handle_admin_teams(
     let data = config
         .teams
         .iter()
-        .map(|team| {
-            let rate_limit = team.policy.rate_limit.as_ref().map(|l| {
-                json!({
-                    "rpm": l.rpm,
-                    "tpm": l.tpm
-                })
-            });
-            // NOTE: api_key is intentionally NOT included in the list
-            // response. Fetch it explicitly via GET /admin/teams/api_keys.
-            json!({
-                "id": team.id,
-                "group": team.group,
-                "enabled": team.enabled.unwrap_or(true),
-                "policy": {
-                    "allowed_routers": team.policy.allowed_routers,
-                    "allowed_models": team.policy.allowed_models,
-                    "rate_limit": rate_limit
-                }
-            })
-        })
+        .map(|team| teams_json_response(team, &config))
         .collect::<Vec<_>>();
 
     Response::builder()
@@ -78,6 +59,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     allowed_models: Option<Vec<String>>,
     #[serde(default)]
+    limit_policy: Option<String>,
+    #[serde(default)]
     rate_limit: Option<TeamRateLimitInput>,
 }
 
@@ -93,6 +76,8 @@ struct UpdateTeamRequest {
     /// `None` leaves the field unchanged.
     #[serde(default, deserialize_with = "deserialize_optional_optional_vec")]
     allowed_models: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_optional_optional_string")]
+    limit_policy: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional_rate_limit")]
     rate_limit: Option<Option<TeamRateLimitInput>>,
 }
@@ -103,6 +88,31 @@ struct TeamRateLimitInput {
     rpm: Option<i32>,
     #[serde(default)]
     tpm: Option<i32>,
+    #[serde(default)]
+    rpd: Option<u64>,
+    #[serde(default)]
+    tpd: Option<u64>,
+    #[serde(default)]
+    rpmo: Option<u64>,
+    #[serde(default)]
+    tpmo: Option<u64>,
+}
+
+fn deserialize_optional_optional_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::String(s) => Ok(Some(Some(s))),
+        other => Err(serde::de::Error::custom(format!(
+            "limit_policy must be null or a string, got {other:?}"
+        ))),
+    }
 }
 
 fn deserialize_optional_optional_vec<'de, D>(
@@ -164,12 +174,21 @@ fn generate_team_api_key() -> String {
     format!("sk-apex-{hex}")
 }
 
-fn teams_json_response(team: &crate::config::Team) -> serde_json::Value {
-    let rate_limit = team
-        .policy
-        .rate_limit
-        .as_ref()
-        .map(|l| json!({"rpm": l.rpm, "tpm": l.tpm}));
+fn teams_json_response(
+    team: &crate::config::Team,
+    cfg: &crate::config::Config,
+) -> serde_json::Value {
+    let rate_limit = team.policy.rate_limit.as_ref().map(|l| {
+        json!({
+            "rpm": l.rpm,
+            "tpm": l.tpm,
+            "rpd": l.rpd,
+            "tpd": l.tpd,
+            "rpmo": l.rpmo,
+            "tpmo": l.tpmo,
+        })
+    });
+    let effective_limit = cfg.resolve_effective_limit(team);
     // NOTE: api_key is intentionally NOT included in the standard response.
     // Create responses overlay it afterwards (only-time reveal); other reads
     // go through GET /admin/teams/api_keys.
@@ -180,8 +199,10 @@ fn teams_json_response(team: &crate::config::Team) -> serde_json::Value {
         "policy": {
             "allowed_routers": team.policy.allowed_routers,
             "allowed_models": team.policy.allowed_models,
+            "limit_policy": team.policy.limit_policy,
             "rate_limit": rate_limit,
-        }
+        },
+        "effective_limit": effective_limit,
     })
 }
 
@@ -217,10 +238,29 @@ pub(crate) async fn handle_admin_create_team(
         .unwrap_or_else(generate_team_api_key);
 
     let allowed_routers = payload.allowed_routers.unwrap_or_default();
-    let rate_limit = payload.rate_limit.map(|r| crate::config::TeamRateLimit {
-        rpm: r.rpm,
-        tpm: r.tpm,
+    let limit_policy = payload.limit_policy.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
     });
+    if let Some(ref r) = payload.rate_limit {
+        if r.rpm.is_some_and(|v| v < 0) {
+            return error_response(StatusCode::BAD_REQUEST, "rate_limit.rpm must be >= 0");
+        }
+        if r.tpm.is_some_and(|v| v < 0) {
+            return error_response(StatusCode::BAD_REQUEST, "rate_limit.tpm must be >= 0");
+        }
+    }
+    let rate_limit = payload
+        .rate_limit
+        .map(|r| crate::config::TeamRateLimit {
+            rpm: r.rpm.filter(|&v| v > 0),
+            tpm: r.tpm.filter(|&v| v > 0),
+            rpd: r.rpd.filter(|&v| v > 0),
+            tpd: r.tpd.filter(|&v| v > 0),
+            rpmo: r.rpmo.filter(|&v| v > 0),
+            tpmo: r.tpmo.filter(|&v| v > 0),
+        })
+        .filter(|rl| !rl.is_empty());
 
     let new_team = crate::config::Team {
         id: id.clone(),
@@ -233,12 +273,13 @@ pub(crate) async fn handle_admin_create_team(
         policy: crate::config::TeamPolicy {
             allowed_routers,
             allowed_models: payload.allowed_models,
+            limit_policy,
             rate_limit,
         },
     };
 
     // Validate uniqueness + apply + persist atomically under the write lock.
-    if let Err(resp) = commit_config(&state, |cfg| {
+    let mut payload_value = match commit_config(&state, |cfg| {
         if cfg.teams.iter().any(|t| t.id == id) {
             return Err(error_response(
                 StatusCode::CONFLICT,
@@ -251,15 +292,23 @@ pub(crate) async fn handle_admin_create_team(
                 "A team with this api_key already exists",
             ));
         }
+        if let Some(ref name) = new_team.policy.limit_policy
+            && cfg.limit_policy(name).is_none()
+        {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Unknown limit policy '{name}'"),
+            ));
+        }
         Arc::make_mut(&mut cfg.teams).push(new_team.clone());
-        Ok(())
+        Ok(teams_json_response(&new_team, cfg))
     }) {
-        return resp;
-    }
+        Ok(val) => val,
+        Err(resp) => return resp,
+    };
 
     // For create only: return the *unmasked* api_key once, so the operator
     // can record it. Subsequent reads will be masked.
-    let mut payload_value = teams_json_response(&new_team);
     if let Some(obj) = payload_value.as_object_mut() {
         obj.insert(
             "api_key".to_string(),
@@ -299,7 +348,19 @@ pub(crate) async fn handle_admin_update_team(
         }
     };
 
-    let updated_team = match commit_config(&state, |cfg| {
+    let response_json = match commit_config(&state, |cfg| {
+        if let Some(ref limit_policy_opt) = payload.limit_policy {
+            let cleaned = limit_policy_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(name) = cleaned
+                && cfg.limit_policy(name).is_none()
+            {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Unknown limit policy '{name}'"),
+                ));
+            }
+        }
+
         let teams = Arc::make_mut(&mut cfg.teams);
         let Some(team) = teams.iter_mut().find(|t| t.id == team_id) else {
             return Err(error_response(StatusCode::NOT_FOUND, "Team not found"));
@@ -324,23 +385,54 @@ pub(crate) async fn handle_admin_update_team(
         if let Some(allowed_models) = payload.allowed_models {
             team.policy.allowed_models = allowed_models;
         }
-        if let Some(rate_limit) = payload.rate_limit {
-            team.policy.rate_limit = rate_limit.map(|r| crate::config::TeamRateLimit {
-                rpm: r.rpm,
-                tpm: r.tpm,
+        if let Some(limit_policy) = payload.limit_policy {
+            team.policy.limit_policy = limit_policy.and_then(|s| {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
             });
         }
+        if let Some(rate_limit) = payload.rate_limit {
+            if let Some(ref r) = rate_limit {
+                if r.rpm.is_some_and(|v| v < 0) {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "rate_limit.rpm must be >= 0",
+                    ));
+                }
+                if r.tpm.is_some_and(|v| v < 0) {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "rate_limit.tpm must be >= 0",
+                    ));
+                }
+            }
+            team.policy.rate_limit = rate_limit
+                .map(|r| crate::config::TeamRateLimit {
+                    rpm: r.rpm.filter(|&v| v > 0),
+                    tpm: r.tpm.filter(|&v| v > 0),
+                    rpd: r.rpd.filter(|&v| v > 0),
+                    tpd: r.tpd.filter(|&v| v > 0),
+                    rpmo: r.rpmo.filter(|&v| v > 0),
+                    tpmo: r.tpmo.filter(|&v| v > 0),
+                })
+                .filter(|rl| !rl.is_empty());
+        }
 
-        Ok(team.clone())
+        let updated = team.clone();
+        Ok(teams_json_response(&updated, cfg))
     }) {
-        Ok(team) => team,
+        Ok(val) => val,
         Err(resp) => return resp,
     };
 
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
-        .body(Body::from(teams_json_response(&updated_team).to_string()))
+        .body(Body::from(response_json.to_string()))
         .unwrap()
 }
 
@@ -420,7 +512,7 @@ pub(crate) async fn handle_admin_reset_team_api_key(
         None => None,
     };
 
-    let (updated_team, new_key) = match commit_config(&state, |cfg| {
+    let (mut payload_value, new_key) = match commit_config(&state, |cfg| {
         if !cfg.teams.iter().any(|t| t.id == team_id) {
             return Err(error_response(StatusCode::NOT_FOUND, "Team not found"));
         }
@@ -451,7 +543,8 @@ pub(crate) async fn handle_admin_reset_team_api_key(
             .find(|t| t.id == team_id)
             .expect("team verified above");
         team.api_key = new_key.clone();
-        Ok((team.clone(), new_key))
+        let updated = team.clone();
+        Ok((teams_json_response(&updated, cfg), new_key))
     }) {
         Ok(result) => result,
         Err(resp) => return resp,
@@ -459,7 +552,6 @@ pub(crate) async fn handle_admin_reset_team_api_key(
 
     tracing::info!("Team '{}' API key reset", team_id);
 
-    let mut payload_value = teams_json_response(&updated_team);
     if let Some(obj) = payload_value.as_object_mut() {
         obj.insert("api_key".to_string(), serde_json::Value::String(new_key));
         obj.insert(
@@ -496,6 +588,7 @@ mod tests {
             policy: crate::config::TeamPolicy {
                 allowed_routers: vec!["default".to_string()],
                 allowed_models: None,
+                limit_policy: None,
                 rate_limit: None,
             },
         });
@@ -507,6 +600,7 @@ mod tests {
             policy: crate::config::TeamPolicy {
                 allowed_routers: vec!["default".to_string()],
                 allowed_models: None,
+                limit_policy: None,
                 rate_limit: None,
             },
         });

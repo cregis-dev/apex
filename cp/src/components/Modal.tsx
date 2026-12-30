@@ -24,7 +24,7 @@ export default function Modal({ open, onClose, title, children, footer, width = 
     <div
       style={{
         position: 'fixed', inset: 0, zIndex: 900,
-        background: 'rgba(40,25,15,0.4)',
+        background: 'var(--backdrop)',
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         // Keep clear of the open-mode banner, which sits above this backdrop.
         paddingTop: 'var(--top-banner-height, 0px)',

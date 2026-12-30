@@ -8,7 +8,7 @@ import RateLimitEditor from '../components/RateLimitEditor.tsx'
 import StatusPill from '../components/StatusPill.tsx'
 import { useToast } from '../components/Toast.tsx'
 import { api, errorMessage } from '../lib/api.ts'
-import type { AdminRouter, AdminTeam, CreateTeamRequest, RateLimit, UpdateTeamRequest } from '../lib/types.ts'
+import type { AdminRouter, AdminTeam, CreateTeamRequest, LimitPolicy, RateLimit, UpdateTeamRequest } from '../lib/types.ts'
 
 // Naming note: on the wire a `Team` record with its `id` is one API key = one
 // *user*; the optional `group` field is the real *team*. The UI below labels
@@ -27,9 +27,9 @@ function Monogram({ id }: { id: string }) {
   return (
     <div style={{
       width: 28, height: 28, borderRadius: 6,
-      background: 'oklch(0.75 0.06 55)',
+      background: 'var(--brand-soft)',
       display: 'flex', alignItems: 'center', justifyContent: 'center',
-      color: '#fff', fontSize: 11, fontWeight: 600, flexShrink: 0,
+      color: 'var(--brand-ink)', fontSize: 11, fontWeight: 600, flexShrink: 0,
     }}>
       {letters}
     </div>
@@ -48,8 +48,13 @@ interface TeamFormState {
   group: string
   allowedRouters: string[]
   allowedModelsCsv: string
+  limitPolicy: string
   rpm: string
   tpm: string
+  rpd: string
+  tpd: string
+  rpmo: string
+  tpmo: string
   enabled: boolean
 }
 
@@ -59,8 +64,13 @@ function emptyForm(): TeamFormState {
     group: '',
     allowedRouters: [],
     allowedModelsCsv: '',
+    limitPolicy: '',
     rpm: '',
     tpm: '',
+    rpd: '',
+    tpd: '',
+    rpmo: '',
+    tpmo: '',
     enabled: true,
   }
 }
@@ -71,18 +81,35 @@ function teamToForm(team: AdminTeam): TeamFormState {
     group: team.group ?? '',
     allowedRouters: team.policy.allowed_routers,
     allowedModelsCsv: (team.policy.allowed_models ?? []).join(', '),
+    limitPolicy: team.policy.limit_policy ?? '',
     rpm: team.policy.rate_limit?.rpm != null ? String(team.policy.rate_limit.rpm) : '',
     tpm: team.policy.rate_limit?.tpm != null ? String(team.policy.rate_limit.tpm) : '',
+    rpd: team.policy.rate_limit?.rpd != null ? String(team.policy.rate_limit.rpd) : '',
+    tpd: team.policy.rate_limit?.tpd != null ? String(team.policy.rate_limit.tpd) : '',
+    rpmo: team.policy.rate_limit?.rpmo != null ? String(team.policy.rate_limit.rpmo) : '',
+    tpmo: team.policy.rate_limit?.tpmo != null ? String(team.policy.rate_limit.tpmo) : '',
     enabled: team.enabled,
   }
 }
 
-function parseInt32(value: string): number | null {
+const I32_MAX = 2_147_483_647
+
+function parseStrictLimit(
+  value: string,
+  max?: number,
+): { ok: true; value: number | null } | { ok: false } {
   const trimmed = value.trim()
-  if (!trimmed) return null
+  if (!trimmed) return { ok: true, value: null }
+  if (!/^\d+$/.test(trimmed)) return { ok: false }
   const n = Number(trimmed)
-  if (!Number.isFinite(n) || n < 0) return null
-  return Math.floor(n)
+  if (!Number.isSafeInteger(n) || n < 0) return { ok: false }
+  if (max != null && n > max) return { ok: false }
+  return { ok: true, value: n }
+}
+
+function parseInt32(value: string, max?: number): number | null {
+  const parsed = parseStrictLimit(value, max)
+  return parsed.ok ? parsed.value : null
 }
 
 function buildCreatePayload(form: TeamFormState): CreateTeamRequest {
@@ -92,14 +119,19 @@ function buildCreatePayload(form: TeamFormState): CreateTeamRequest {
     .filter(Boolean)
   const rpm = parseInt32(form.rpm)
   const tpm = parseInt32(form.tpm)
-  const hasLimit = rpm != null || tpm != null
+  const rpd = parseInt32(form.rpd)
+  const tpd = parseInt32(form.tpd)
+  const rpmo = parseInt32(form.rpmo)
+  const tpmo = parseInt32(form.tpmo)
+  const hasLimit = [rpm, tpm, rpd, tpd, rpmo, tpmo].some((v) => v != null && v > 0)
   return {
     id: form.id.trim(),
     group: form.group.trim() || null,
     enabled: form.enabled,
     allowed_routers: form.allowedRouters,
     allowed_models: models.length > 0 ? models : null,
-    rate_limit: hasLimit ? { rpm, tpm } : null,
+    limit_policy: form.limitPolicy.trim() || null,
+    rate_limit: hasLimit ? { rpm, tpm, rpd, tpd, rpmo, tpmo } : null,
   }
 }
 
@@ -125,13 +157,27 @@ function buildUpdatePayload(form: TeamFormState, original: AdminTeam): UpdateTea
   if (!sameModels) {
     payload.allowed_models = models.length > 0 ? models : null
   }
+  const origPolicy = original.policy.limit_policy ?? ''
+  if (form.limitPolicy.trim() !== origPolicy) {
+    payload.limit_policy = form.limitPolicy.trim() || null
+  }
   const rpm = parseInt32(form.rpm)
   const tpm = parseInt32(form.tpm)
-  const hasLimit = rpm != null || tpm != null
-  const origRpm = original.policy.rate_limit?.rpm ?? null
-  const origTpm = original.policy.rate_limit?.tpm ?? null
-  if ((rpm ?? null) !== origRpm || (tpm ?? null) !== origTpm) {
-    payload.rate_limit = hasLimit ? { rpm, tpm } : null
+  const rpd = parseInt32(form.rpd)
+  const tpd = parseInt32(form.tpd)
+  const rpmo = parseInt32(form.rpmo)
+  const tpmo = parseInt32(form.tpmo)
+  const hasLimit = [rpm, tpm, rpd, tpd, rpmo, tpmo].some((v) => v != null && v > 0)
+  const rl = original.policy.rate_limit
+  const changed =
+    (rpm ?? null) !== (rl?.rpm ?? null) ||
+    (tpm ?? null) !== (rl?.tpm ?? null) ||
+    (rpd ?? null) !== (rl?.rpd ?? null) ||
+    (tpd ?? null) !== (rl?.tpd ?? null) ||
+    (rpmo ?? null) !== (rl?.rpmo ?? null) ||
+    (tpmo ?? null) !== (rl?.tpmo ?? null)
+  if (changed) {
+    payload.rate_limit = hasLimit ? { rpm, tpm, rpd, tpd, rpmo, tpmo } : null
   }
   return payload
 }
@@ -141,6 +187,7 @@ interface TeamEditorModalProps {
   mode: 'create' | 'edit'
   initial: TeamFormState
   routers: AdminRouter[]
+  policies: LimitPolicy[]
   existingGroups: string[]
   busy: boolean
   error?: string
@@ -149,7 +196,7 @@ interface TeamEditorModalProps {
 }
 
 function TeamEditorModal({
-  open, mode, initial, routers, existingGroups,
+  open, mode, initial, routers, policies, existingGroups,
   busy, error, onCancel, onSubmit,
 }: TeamEditorModalProps) {
   const [form, setForm] = useState<TeamFormState>(initial)
@@ -170,6 +217,15 @@ function TeamEditorModal({
 
   const idInvalid = mode === 'create' && !form.id.trim()
   const noRouters = form.allowedRouters.length === 0
+  const limitValidity = {
+    rpm: parseStrictLimit(form.rpm, I32_MAX),
+    tpm: parseStrictLimit(form.tpm, I32_MAX),
+    rpd: parseStrictLimit(form.rpd),
+    tpd: parseStrictLimit(form.tpd),
+    rpmo: parseStrictLimit(form.rpmo),
+    tpmo: parseStrictLimit(form.tpmo),
+  }
+  const anyLimitInvalid = Object.values(limitValidity).some((r) => !r.ok)
 
   return (
     <Modal
@@ -182,7 +238,7 @@ function TeamEditorModal({
           <button className="btn btn-sm" onClick={onCancel} disabled={busy}>Cancel</button>
           <button
             className="btn btn-primary btn-sm"
-            disabled={busy || idInvalid || noRouters}
+            disabled={busy || idInvalid || noRouters || anyLimitInvalid}
             onClick={() => onSubmit(form)}
           >
             {busy ? <span className="spinner" style={{ width: 12, height: 12 }} /> : null}
@@ -273,28 +329,47 @@ function TeamEditorModal({
           />
         </Field>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <Field label="Requests / minute (RPM)">
-            <input
-              className="input"
-              value={form.rpm}
-              onChange={(e) => setForm((f) => ({ ...f, rpm: e.target.value }))}
-              placeholder="—"
-              inputMode="numeric"
-              style={{ width: '100%' }}
-            />
+        <Field label="Limit policy">
+          <select
+            className="select"
+            value={form.limitPolicy}
+            onChange={(e) => setForm((f) => ({ ...f, limitPolicy: e.target.value }))}
+            style={{ width: '100%' }}
+          >
+            <option value="">Inherit from team / global default</option>
+            {policies.map((p) => (
+              <option key={p.name} value={p.name}>
+                {p.name}{p.mode === 'warn' ? ' [warn]' : ''}{p.description ? ` — ${p.description}` : ''}
+              </option>
+            ))}
+          </select>
+        </Field>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <Field label="Override RPM">
+            <input className="input" value={form.rpm} onChange={(e) => setForm((f) => ({ ...f, rpm: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.rpm.ok ? 'var(--err)' : undefined }} />
           </Field>
-          <Field label="Tokens / minute (TPM)">
-            <input
-              className="input"
-              value={form.tpm}
-              onChange={(e) => setForm((f) => ({ ...f, tpm: e.target.value }))}
-              placeholder="—"
-              inputMode="numeric"
-              style={{ width: '100%' }}
-            />
+          <Field label="Override TPM">
+            <input className="input" value={form.tpm} onChange={(e) => setForm((f) => ({ ...f, tpm: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.tpm.ok ? 'var(--err)' : undefined }} />
+          </Field>
+          <Field label="Override RPD (daily req)">
+            <input className="input" value={form.rpd} onChange={(e) => setForm((f) => ({ ...f, rpd: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.rpd.ok ? 'var(--err)' : undefined }} />
+          </Field>
+          <Field label="Override TPD (daily tok)">
+            <input className="input" value={form.tpd} onChange={(e) => setForm((f) => ({ ...f, tpd: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.tpd.ok ? 'var(--err)' : undefined }} />
+          </Field>
+          <Field label="Override RPMo (monthly req)">
+            <input className="input" value={form.rpmo} onChange={(e) => setForm((f) => ({ ...f, rpmo: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.rpmo.ok ? 'var(--err)' : undefined }} />
+          </Field>
+          <Field label="Override TPMo (monthly tok)">
+            <input className="input" value={form.tpmo} onChange={(e) => setForm((f) => ({ ...f, tpmo: e.target.value }))} placeholder="inherit" inputMode="numeric" style={{ width: '100%', borderColor: !limitValidity.tpmo.ok ? 'var(--err)' : undefined }} />
           </Field>
         </div>
+        {anyLimitInvalid && (
+          <div style={{ fontSize: 11.5, color: 'var(--err)', marginTop: -6 }}>
+            Limits must be non-negative whole numbers (RPM/TPM max 2,147,483,647). Leave blank to inherit.
+          </div>
+        )}
 
         <Field label="Status">
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
@@ -342,9 +417,17 @@ export default function TeamsPage() {
     queryFn: api.teamApiKeys,
     staleTime: 30_000,
   })
+  const { data: policiesData } = useQuery({
+    queryKey: ['limitPolicies'],
+    queryFn: api.limitPolicies,
+  })
 
   const teams = data?.data ?? []
   const routers = routersData?.data ?? []
+  const policies = policiesData?.policies ?? []
+  const defaultPolicy = policiesData?.default_policy ?? null
+  const groupBindings = policiesData?.group_bindings ?? {}
+  const usageMap = policiesData?.usage ?? {}
   const keyById = new Map((keysData?.data ?? []).map((e) => [e.id, e.api_key]))
 
   const [search, setSearch] = useState('')
@@ -367,6 +450,7 @@ export default function TeamsPage() {
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ['teams'] })
     void qc.invalidateQueries({ queryKey: ['teams', 'api_keys'] })
+    void qc.invalidateQueries({ queryKey: ['limitPolicies'] })
   }
 
   const createMutation = useMutation({
@@ -434,12 +518,11 @@ export default function TeamsPage() {
   })
 
   const rateLimitMutation = useMutation({
-    mutationFn: ({ id, rate_limit }: { id: string; rate_limit: RateLimit | null }) =>
-      api.updateTeam(id, { rate_limit }),
+    mutationFn: ({ id, limit_policy, rate_limit }: { id: string; limit_policy: string | null; rate_limit: RateLimit | null }) =>
+      api.updateTeam(id, { limit_policy, rate_limit }),
     onSuccess: (updated) => {
       invalidate()
-      const has = updated.policy.rate_limit?.rpm != null || updated.policy.rate_limit?.tpm != null
-      push(`Rate limit ${has ? 'saved' : 'removed'} for "${updated.id}"`, 'ok')
+      push(`Policy & limits saved for "${updated.id}"`, 'ok')
       setRlTeam(null)
     },
     onError: (err: unknown) => {
@@ -770,11 +853,24 @@ export default function TeamsPage() {
                             <td>
                               <button
                                 className="btn btn-ghost btn-sm"
-                                title="Edit rate limit"
+                                title="Edit policy & rate limit"
                                 onClick={() => { setRlError(undefined); setRlTeam(team) }}
                                 style={{ fontFamily: 'var(--font-mono)', fontSize: 12, padding: '2px 6px', gap: 6 }}
                               >
-                                {rl?.rpm != null || rl?.tpm != null ? (
+                                {team.effective_limit && team.effective_limit.source !== 'none' ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                    {team.effective_limit.policy_name ? (
+                                      <span className="badge" style={{ fontSize: 11 }}>{team.effective_limit.policy_name}</span>
+                                    ) : null}
+                                    {team.effective_limit.rpm != null || team.effective_limit.tpm != null ? (
+                                      <span>
+                                        {team.effective_limit.rpm != null ? `${fmt(team.effective_limit.rpm)} rpm` : ''}
+                                        {team.effective_limit.rpm != null && team.effective_limit.tpm != null ? ' / ' : ''}
+                                        {team.effective_limit.tpm != null ? `${fmt(team.effective_limit.tpm)} tpm` : ''}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                ) : rl?.rpm != null || rl?.tpm != null ? (
                                   <span>
                                     {rl?.rpm != null ? `${fmt(rl.rpm)} rpm` : ''}
                                     {rl?.rpm != null && rl?.tpm != null ? ' / ' : ''}
@@ -843,6 +939,7 @@ export default function TeamsPage() {
         mode={editorMode}
         initial={editorInitial}
         routers={routers}
+        policies={policies}
         existingGroups={allGroups}
         busy={createMutation.isPending || updateMutation.isPending}
         error={editorError}
@@ -923,7 +1020,7 @@ export default function TeamsPage() {
             </button>
             <button
               className="btn btn-sm"
-              style={{ background: 'var(--warn)', color: '#fff', borderColor: 'transparent' }}
+              style={{ background: 'var(--warn-soft)', color: 'var(--warn-ink)', borderColor: 'transparent' }}
               disabled={resetKeyMutation.isPending}
               onClick={() => pendingReset && resetKeyMutation.mutate(pendingReset.id)}
             >
@@ -969,8 +1066,7 @@ export default function TeamsPage() {
               Cancel
             </button>
             <button
-              className="btn btn-sm"
-              style={{ background: 'var(--err)', color: '#fff', borderColor: 'transparent' }}
+              className="btn btn-sm btn-danger"
               disabled={deleteMutation.isPending}
               onClick={() => pendingDelete && deleteMutation.mutate(pendingDelete.id)}
             >
@@ -1005,10 +1101,14 @@ export default function TeamsPage() {
         <RateLimitEditor
           key={rlTeam.id}
           team={rlTeam}
+          policies={policies}
+          defaultPolicy={defaultPolicy}
+          groupBindings={groupBindings}
+          periodUsage={usageMap[rlTeam.id]}
           busy={rateLimitMutation.isPending}
           error={rlError}
           onCancel={() => setRlTeam(null)}
-          onSubmit={(rate_limit) => { setRlError(undefined); rateLimitMutation.mutate({ id: rlTeam.id, rate_limit }) }}
+          onSubmit={(payload) => { setRlError(undefined); rateLimitMutation.mutate({ id: rlTeam.id, ...payload }) }}
         />
       )}
     </>

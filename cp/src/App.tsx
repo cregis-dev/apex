@@ -3,6 +3,9 @@ import { createHashRouter, RouterProvider, Navigate, Outlet } from 'react-router
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ToastProvider } from './components/Toast.tsx'
 import Sidebar from './components/Sidebar.tsx'
+import CommandPalette from './components/CommandPalette.tsx'
+import { ThemeProvider } from './lib/theme.tsx'
+import { ShellProvider } from './lib/shell.tsx'
 import LoginPage from './pages/LoginPage.tsx'
 import BootstrapPage from './pages/BootstrapPage.tsx'
 import InvitePage from './pages/InvitePage.tsx'
@@ -44,12 +47,18 @@ function OpenModeBannerInner() {
     const el = ref.current
     if (!el) return
     const root = document.documentElement
-    const update = () => root.style.setProperty('--top-banner-height', `${el.getBoundingClientRect().bottom}px`)
+    const scroller = el.parentElement
+    const update = () => {
+      const bottom = Math.max(0, el.getBoundingClientRect().bottom)
+      root.style.setProperty('--top-banner-height', `${bottom}px`)
+    }
     update()
     const observer = new ResizeObserver(update)
     observer.observe(el)
+    scroller?.addEventListener('scroll', update, { passive: true })
     return () => {
       observer.disconnect()
+      scroller?.removeEventListener('scroll', update)
       root.style.removeProperty('--top-banner-height')
     }
   }, [])
@@ -78,6 +87,7 @@ function Shell() {
         <OpenModeBanner />
         <Outlet />
       </div>
+      <CommandPalette />
     </div>
   )
 }
@@ -217,8 +227,12 @@ export default function App() {
   }
 
   return (
-    <SessionContext.Provider value={session}>
-      <ToastProvider>{content}</ToastProvider>
-    </SessionContext.Provider>
+    <ThemeProvider>
+      <ShellProvider>
+        <SessionContext.Provider value={session}>
+          <ToastProvider>{content}</ToastProvider>
+        </SessionContext.Provider>
+      </ShellProvider>
+    </ThemeProvider>
   )
 }

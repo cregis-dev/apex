@@ -475,10 +475,12 @@ fn handle_team_command(cli: &Cli, command: &TeamCommand) -> anyhow::Result<()> {
                 policy: config::TeamPolicy {
                     allowed_routers: args.routers.clone(),
                     allowed_models: args.models.clone(),
+                    limit_policy: None,
                     rate_limit: if args.rpm.is_some() || args.tpm.is_some() {
                         Some(config::TeamRateLimit {
                             rpm: args.rpm,
                             tpm: args.tpm,
+                            ..Default::default()
                         })
                     } else {
                         None
@@ -1388,6 +1390,9 @@ fn init_config(path: &std::path::Path) -> anyhow::Result<()> {
         retention: Default::default(),
         pricing: None,
         profiling: None,
+        limit_policies: vec![],
+        group_limit_policies: Default::default(),
+        default_limit_policy: None,
     };
     config::save_config(path, &config)
         .with_context(|| format!("failed to write config: {}", path.display()))?;

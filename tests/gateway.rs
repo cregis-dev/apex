@@ -23,6 +23,7 @@ async fn e2e_openai_route_success() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -92,6 +93,7 @@ async fn e2e_openai_embeddings_route_forwards_path_and_body() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -230,6 +232,7 @@ async fn e2e_fallback_on_failure() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -320,9 +323,11 @@ async fn admin_list_masks_keys() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: Some(TeamRateLimit {
                 rpm: Some(10),
                 tpm: None,
+                ..Default::default()
             }),
         },
         group: None,
@@ -334,6 +339,7 @@ async fn admin_list_masks_keys() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -538,6 +544,7 @@ async fn e2e_retry_succeeds_after_transient_upstream_failures() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -1001,6 +1008,7 @@ async fn upstream_header_timeout_triggers_fallback_when_primary_hangs() {
         policy: TeamPolicy {
             allowed_routers: vec!["r1".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,
@@ -1116,6 +1124,7 @@ async fn channel_test_does_not_append_v1_when_base_url_ends_with_version_suffix(
         policy: TeamPolicy {
             allowed_routers: vec!["r-v3".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,

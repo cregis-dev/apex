@@ -1388,8 +1388,7 @@ export default function ChannelsPage() {
               Cancel
             </button>
             <button
-              className="btn btn-sm"
-              style={{ background: 'var(--err)', color: '#fff', borderColor: 'transparent' }}
+              className="btn btn-sm btn-danger"
               disabled={deleteMutation.isPending}
               onClick={() => pendingDelete && deleteMutation.mutate(pendingDelete.name)}
             >

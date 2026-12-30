@@ -117,13 +117,25 @@ impl AdminAuthState {
     }
 
     /// Lightweight per-source burst guard for `/api/cp/auth/*/start`.
+    /// Uses the rightmost non-empty `X-Forwarded-For` entry (the address appended
+    /// by the immediate reverse proxy) so clients cannot bypass the limit by
+    /// prepending spoofed IPs.
     pub(crate) fn check_rate_limit(&self, headers: &HeaderMap) -> Result<(), Response<Body>> {
         let bucket = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.rsplit(','))
             .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .find(|v| !v.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
             .unwrap_or("local")
             .to_string();
         let next = self
@@ -510,5 +522,20 @@ mod tests {
         assert!(state.take_login(&id).is_none());
         assert!(state.take_registration(&id).is_some());
         assert!(state.take_registration(&id).is_none());
+    }
+
+    #[test]
+    fn rate_limit_uses_rightmost_xff_to_prevent_spoofing() {
+        let state = AdminAuthState::default();
+        for i in 0..MAX_CEREMONY_STARTS_PER_MINUTE {
+            let xff = format!("203.0.113.{}, 198.51.100.10", i % 250);
+            let h = headers(&[("x-forwarded-for", &xff)]);
+            assert!(state.check_rate_limit(&h).is_ok(), "attempt {i} should pass");
+        }
+        let spoofed = headers(&[("x-forwarded-for", "192.0.2.99, 198.51.100.10")]);
+        assert_eq!(
+            state.check_rate_limit(&spoofed).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 }

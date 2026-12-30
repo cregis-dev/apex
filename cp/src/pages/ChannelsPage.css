@@ -1,5 +1,5 @@
 /* Keep long names readable and secondary metadata out of the name's line. */
-.channels-page { max-width: 1600px; width: 100%; }
+.channels-page { width: 100%; }
 .channels-head { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .channels-summary { display: flex; flex-wrap: wrap; gap: 8px 20px; flex-shrink: 0; color: var(--muted); font-size: 12px; letter-spacing: 0.01em; }
 .channels-summary strong { color: var(--ink); font-size: 14px; font-weight: 600; margin-right: 4px; }
