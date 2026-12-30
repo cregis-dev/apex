@@ -2523,7 +2523,10 @@ mod tests {
             "connection",
             "upgrade",
         ] {
-            assert!(out.get(blocked).is_none(), "header '{blocked}' must be stripped");
+            assert!(
+                out.get(blocked).is_none(),
+                "header '{blocked}' must be stripped"
+            );
         }
         assert_eq!(out.get("content-type").unwrap(), "application/json");
         assert_eq!(out.get("accept").unwrap(), "text/event-stream");

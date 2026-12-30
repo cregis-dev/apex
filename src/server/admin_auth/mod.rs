@@ -530,7 +530,10 @@ mod tests {
         for i in 0..MAX_CEREMONY_STARTS_PER_MINUTE {
             let xff = format!("203.0.113.{}, 198.51.100.10", i % 250);
             let h = headers(&[("x-forwarded-for", &xff)]);
-            assert!(state.check_rate_limit(&h).is_ok(), "attempt {i} should pass");
+            assert!(
+                state.check_rate_limit(&h).is_ok(),
+                "attempt {i} should pass"
+            );
         }
         let spoofed = headers(&[("x-forwarded-for", "192.0.2.99, 198.51.100.10")]);
         assert_eq!(

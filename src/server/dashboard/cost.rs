@@ -156,11 +156,11 @@ pub(super) fn build_cost_section(
     for rec in previous {
         if let Some(rule) = rule_for(rec) {
             if rule.is_subscription() {
-                *prev_sub_toks.entry(rule.name.as_str()).or_insert(0.0) +=
-                    (rec.input_tokens.max(0)
-                        + rec.output_tokens.max(0)
-                        + rec.cache_read_tokens.max(0)
-                        + rec.cache_write_tokens.max(0)) as f64;
+                *prev_sub_toks.entry(rule.name.as_str()).or_insert(0.0) += (rec.input_tokens.max(0)
+                    + rec.output_tokens.max(0)
+                    + rec.cache_read_tokens.max(0)
+                    + rec.cache_write_tokens.max(0))
+                    as f64;
             } else {
                 prev_actual += reference_cost_of(rec, rule, unit);
             }
@@ -299,9 +299,9 @@ pub(super) fn build_cost_section_with_prev_cost(
             && rec.cache_read_tokens > 0
             && let Some(p) = rule.price_for(&rec.model)
         {
-            cache_saved_estimate +=
-                ((p.input - p.cache_read_rate()).max(0.0) * rec.cache_read_tokens as f64)
-                    / unit.max(1.0);
+            cache_saved_estimate += ((p.input - p.cache_read_rate()).max(0.0)
+                * rec.cache_read_tokens as f64)
+                / unit.max(1.0);
         }
         reference_total += reference;
         actual_total += actual;

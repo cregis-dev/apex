@@ -344,9 +344,7 @@ impl TeamRateLimiter {
         }
 
         // 3. Check Daily / Monthly quotas (only for inference requests).
-        if has_quota_limit
-            && let Some(counter) = quotas.get(team_id)
-        {
+        if has_quota_limit && let Some(counter) = quotas.get(team_id) {
             if violation.is_none()
                 && let Some(rpd) = limits.rpd
                 && counter.day_requests.saturating_add(1) > rpd

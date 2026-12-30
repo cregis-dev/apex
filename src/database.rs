@@ -320,7 +320,10 @@ impl Database {
             "ALTER TABLE usage_records ADD COLUMN total_latency_ms REAL",
             [],
         );
-        let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN upstream_model TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE usage_records ADD COLUMN upstream_model TEXT",
+            [],
+        );
         let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN protocol TEXT", []);
         let _ = conn.execute("ALTER TABLE usage_records ADD COLUMN endpoint TEXT", []);
         let _ = conn.execute(
@@ -1101,7 +1104,11 @@ impl Database {
 
     /// Count successful requests and input+output tokens for a single team
     /// since `since_timestamp` (`%Y-%m-%d %H:%M:%S` local time).
-    pub fn get_team_period_usage(&self, team_id: &str, since_timestamp: &str) -> Result<(u64, u64)> {
+    pub fn get_team_period_usage(
+        &self,
+        team_id: &str,
+        since_timestamp: &str,
+    ) -> Result<(u64, u64)> {
         let conn = self
             .read_conn
             .lock()
@@ -1226,10 +1233,12 @@ impl Database {
                 {
                     continue;
                 }
-                let hit = per_user.entry(team_id.clone()).or_insert_with(|| SimulationUserHit {
-                    team_id,
-                    ..SimulationUserHit::default()
-                });
+                let hit = per_user
+                    .entry(team_id.clone())
+                    .or_insert_with(|| SimulationUserHit {
+                        team_id,
+                        ..SimulationUserHit::default()
+                    });
                 hit.peak_rpm = hit.peak_rpm.max(rpm);
                 hit.peak_tpm = hit.peak_tpm.max(tpm);
                 if limits.rpm.is_some_and(|l| rpm > l as u64) {
@@ -1264,10 +1273,12 @@ impl Database {
                 {
                     continue;
                 }
-                let hit = per_user.entry(team_id.clone()).or_insert_with(|| SimulationUserHit {
-                    team_id,
-                    ..SimulationUserHit::default()
-                });
+                let hit = per_user
+                    .entry(team_id.clone())
+                    .or_insert_with(|| SimulationUserHit {
+                        team_id,
+                        ..SimulationUserHit::default()
+                    });
                 hit.peak_rpd = hit.peak_rpd.max(rpd);
                 hit.peak_tpd = hit.peak_tpd.max(tpd);
                 hit.total_requests_7d = hit.total_requests_7d.saturating_add(rpd);

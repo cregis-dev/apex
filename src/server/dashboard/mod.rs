@@ -474,123 +474,126 @@ pub(super) async fn dashboard_analytics_api_handler(
     };
     let db = state.database.clone();
 
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<DashboardAnalyticsResponse> {
-        let window = dashboard_window(params.get("range").map(String::as_str));
-        let mut query = build_dashboard_usage_query(&params, window.current_start, window.current_end);
-        let mut previous_query =
-            build_dashboard_usage_query(&params, window.previous_start, window.previous_end);
-        apply_group_filter(&mut query, &params, &teams_arc);
-        apply_group_filter(&mut previous_query, &params, &teams_arc);
+    let result =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<DashboardAnalyticsResponse> {
+            let window = dashboard_window(params.get("range").map(String::as_str));
+            let mut query =
+                build_dashboard_usage_query(&params, window.current_start, window.current_end);
+            let mut previous_query =
+                build_dashboard_usage_query(&params, window.previous_start, window.previous_end);
+            apply_group_filter(&mut query, &params, &teams_arc);
+            apply_group_filter(&mut previous_query, &params, &teams_arc);
 
-        let options_query = UsageRecordQuery {
-            start_time: Some(format_dashboard_timestamp(window.current_start)),
-            end_time: Some(format_dashboard_timestamp(window.current_end)),
-            ..UsageRecordQuery::default()
-        };
+            let options_query = UsageRecordQuery {
+                start_time: Some(format_dashboard_timestamp(window.current_start)),
+                end_time: Some(format_dashboard_timestamp(window.current_end)),
+                ..UsageRecordQuery::default()
+            };
 
-        let current_records = db.get_usage_records_for_analytics(&query)?;
-        let previous = db.get_usage_aggregate(&previous_query)?;
-        let options = db.get_filter_options(&options_query)?;
-        let filter_options = DashboardFilterOptions {
-            groups: resolve_group_options(&teams_arc),
-            teams: options.teams,
-            models: options.models,
-            routers: options.routers,
-            channels: options.channels,
-            clients: options.clients,
-        };
+            let current_records = db.get_usage_records_for_analytics(&query)?;
+            let previous = db.get_usage_aggregate(&previous_query)?;
+            let options = db.get_filter_options(&options_query)?;
+            let filter_options = DashboardFilterOptions {
+                groups: resolve_group_options(&teams_arc),
+                teams: options.teams,
+                models: options.models,
+                routers: options.routers,
+                channels: options.channels,
+                clients: options.clients,
+            };
 
-        let filtered = [
-            "group",
-            "team_id",
-            "router",
-            "channel",
-            "model",
-            "client",
-            "status",
-            "session_key",
-        ]
-        .iter()
-        .any(|k| {
-            params
-                .get(*k)
-                .map(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("all"))
-                .unwrap_or(false)
-        });
-        let window_secs = (window.current_end - window.current_start).num_seconds() as f64;
-        let cost = pricing_opt.as_ref().map(|pricing| {
-            let prev_totals = db
-                .get_channel_model_token_totals(&previous_query)
-                .unwrap_or_default();
-            let prev_actual = previous_actual_cost_from_totals(
-                &prev_totals,
-                pricing,
+            let filtered = [
+                "group",
+                "team_id",
+                "router",
+                "channel",
+                "model",
+                "client",
+                "status",
+                "session_key",
+            ]
+            .iter()
+            .any(|k| {
+                params
+                    .get(*k)
+                    .map(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("all"))
+                    .unwrap_or(false)
+            });
+            let window_secs = (window.current_end - window.current_start).num_seconds() as f64;
+            let cost = pricing_opt.as_ref().map(|pricing| {
+                let prev_totals = db
+                    .get_channel_model_token_totals(&previous_query)
+                    .unwrap_or_default();
+                let prev_actual = previous_actual_cost_from_totals(
+                    &prev_totals,
+                    pricing,
+                    &channels_arc,
+                    window_secs,
+                    filtered,
+                );
+                build_cost_section_with_prev_cost(
+                    &current_records,
+                    prev_actual,
+                    pricing,
+                    &channels_arc,
+                    &teams_arc,
+                    window_secs,
+                    filtered,
+                )
+            });
+            let behavior = profiling_opt.filter(|p| p.enabled).map(|p| {
+                let baseline_start =
+                    window.current_start - ChronoDuration::days(BEHAVIOR_BASELINE_DAYS);
+                let hour_floor = |t: NaiveDateTime| t.format("%Y-%m-%d %H:00:00").to_string();
+                let baseline = db
+                    .get_rollup_between(
+                        &hour_floor(baseline_start),
+                        &hour_floor(window.current_start),
+                    )
+                    .unwrap_or_default();
+                build_behavior_section(
+                    &current_records,
+                    &baseline,
+                    &p.thresholds,
+                    &teams_arc,
+                    pricing_opt.as_ref(),
+                    &channels_arc,
+                    &window,
+                )
+            });
+
+            let trend = build_trend_section(&current_records, &window);
+            let performance = build_performance_section(
+                &current_records,
+                pricing_opt.as_ref(),
                 &channels_arc,
                 window_secs,
                 filtered,
             );
-            build_cost_section_with_prev_cost(
-                &current_records,
-                prev_actual,
-                pricing,
-                &channels_arc,
-                &teams_arc,
-                window_secs,
-                filtered,
-            )
-        });
-        let behavior = profiling_opt.filter(|p| p.enabled).map(|p| {
-            let baseline_start = window.current_start - ChronoDuration::days(BEHAVIOR_BASELINE_DAYS);
-            let hour_floor = |t: NaiveDateTime| t.format("%Y-%m-%d %H:00:00").to_string();
-            let baseline = db
-                .get_rollup_between(
-                    &hour_floor(baseline_start),
-                    &hour_floor(window.current_start),
-                )
-                .unwrap_or_default();
-            build_behavior_section(
-                &current_records,
-                &baseline,
-                &p.thresholds,
-                &teams_arc,
-                pricing_opt.as_ref(),
-                &channels_arc,
-                &window,
-            )
-        });
+            let errors = build_error_breakdown_section(&current_records);
 
-        let trend = build_trend_section(&current_records, &window);
-        let performance = build_performance_section(
-            &current_records,
-            pricing_opt.as_ref(),
-            &channels_arc,
-            window_secs,
-            filtered,
-        );
-        let errors = build_error_breakdown_section(&current_records);
-
-        Ok(DashboardAnalyticsResponse {
-            generated_at: format_dashboard_timestamp(Local::now().naive_local()),
-            range: window.range,
-            filter_options,
-            overview: build_overview(&current_records, &previous),
-            topology: build_topology_section(&current_records),
-            team_usage: build_team_usage_section(&current_records),
-            system_reliability: build_system_reliability_section(&current_records, &trend),
-            model_router: build_model_router_section(&current_records),
-            client_usage: build_client_usage_section(&current_records),
-            performance,
-            errors,
-            cost,
-            behavior,
-            records_meta: DashboardRecordsMeta {
-                total: current_records.len(),
-                latest_cursor: latest_cursor(&current_records),
-            },
-            trend,
+            Ok(DashboardAnalyticsResponse {
+                generated_at: format_dashboard_timestamp(Local::now().naive_local()),
+                range: window.range,
+                filter_options,
+                overview: build_overview(&current_records, &previous),
+                topology: build_topology_section(&current_records),
+                team_usage: build_team_usage_section(&current_records),
+                system_reliability: build_system_reliability_section(&current_records, &trend),
+                model_router: build_model_router_section(&current_records),
+                client_usage: build_client_usage_section(&current_records),
+                performance,
+                errors,
+                cost,
+                behavior,
+                records_meta: DashboardRecordsMeta {
+                    total: current_records.len(),
+                    latest_cursor: latest_cursor(&current_records),
+                },
+                trend,
+            })
         })
-    })
-    .await;
+        .await;
 
     match result {
         Ok(Ok(response)) => Response::builder()
@@ -645,8 +648,14 @@ pub(super) async fn dashboard_records_api_handler(
             .get("since_id")
             .and_then(|value| value.parse::<i64>().ok());
 
-        db.get_usage_records_page(&query, limit as i64, offset as i64, since_timestamp, since_id)
-            .map(|page| (page, limit, offset))
+        db.get_usage_records_page(
+            &query,
+            limit as i64,
+            offset as i64,
+            since_timestamp,
+            since_id,
+        )
+        .map(|page| (page, limit, offset))
     })
     .await;
 

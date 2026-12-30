@@ -399,11 +399,8 @@ pub(crate) async fn handle_admin_update_limit_bindings(
     };
 
     let result = match commit_config(&state, |cfg| {
-        let policy_names: std::collections::HashSet<String> = cfg
-            .limit_policies
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
+        let policy_names: std::collections::HashSet<String> =
+            cfg.limit_policies.iter().map(|p| p.name.clone()).collect();
         let ensure_exists = |name: &str| -> Result<(), Response<Body>> {
             if !policy_names.contains(name) {
                 return Err(error_response(
@@ -664,9 +661,12 @@ mod tests {
             auth_req("POST", "/admin/limit-policies/init-templates", json!({})),
         )
         .await;
-        let v2: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp2.into_body(), 65536).await.unwrap())
-                .unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp2.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v2["added"].as_array().unwrap().len(), 0);
 
         // 2. Duplicate create -> 409 CONFLICT.
@@ -753,7 +753,11 @@ mod tests {
         // 6. Negative rpm rejected with 400.
         let neg = handle_admin_create_limit_policy(
             State(state.clone()),
-            auth_req("POST", "/admin/limit-policies", json!({"name": "bad-neg", "rpm": -5})),
+            auth_req(
+                "POST",
+                "/admin/limit-policies",
+                json!({"name": "bad-neg", "rpm": -5}),
+            ),
         )
         .await;
         assert_eq!(neg.status(), StatusCode::BAD_REQUEST);

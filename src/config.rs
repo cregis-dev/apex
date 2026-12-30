@@ -1717,7 +1717,10 @@ mod tests {
         super::save_config(&cfg_path, &cfg).unwrap();
 
         let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "existing 0644 config file must tighten to 0600");
+        assert_eq!(
+            mode, 0o600,
+            "existing 0644 config file must tighten to 0600"
+        );
     }
 
     #[test]
@@ -1727,7 +1730,11 @@ mod tests {
         let mut names = std::collections::HashSet::new();
         for t in &templates {
             t.validate().unwrap();
-            assert!(names.insert(t.name.clone()), "duplicate template {}", t.name);
+            assert!(
+                names.insert(t.name.clone()),
+                "duplicate template {}",
+                t.name
+            );
         }
     }
 

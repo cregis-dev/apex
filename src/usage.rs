@@ -502,7 +502,12 @@ impl UsageTrackerState {
         if let Some(reservation) = &self.quota_reservation {
             reservation.refund();
         } else if let Some(limiter) = &self.team_rate_limiter {
-            limiter.refund_failed_request(&self.team_id, self.tpm_limit, self.estimated_tokens, true);
+            limiter.refund_failed_request(
+                &self.team_id,
+                self.tpm_limit,
+                self.estimated_tokens,
+                true,
+            );
         }
 
         self.metrics
@@ -810,7 +815,12 @@ impl Attribution {
         if let Some(reservation) = &self.quota_reservation {
             reservation.refund();
         } else if let Some(limiter) = &self.team_rate_limiter {
-            limiter.refund_failed_request(&self.team_id, self.tpm_limit, self.estimated_tokens, true);
+            limiter.refund_failed_request(
+                &self.team_id,
+                self.tpm_limit,
+                self.estimated_tokens,
+                true,
+            );
         }
     }
 
@@ -1813,7 +1823,9 @@ mod tests {
         tracker.is_stream = true;
         tracker.request_start = Some(Instant::now() - std::time::Duration::from_millis(20));
 
-        tracker.process_sse_line(r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}"#);
+        tracker.process_sse_line(
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+        );
         assert!(tracker.first_token_ms.is_none());
 
         tracker.process_sse_line(r#"data: {"type":"content_block_delta","delta":{"text":"ok"}}"#);

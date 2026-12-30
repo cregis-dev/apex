@@ -879,7 +879,10 @@ async fn test_group_limit_policy_inheritance_and_warn_mode() {
         .header("Authorization", "Bearer sk-strict")
         .body(Body::from(payload.clone()))
         .unwrap();
-    assert_eq!(app.clone().oneshot(req_s1).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(req_s1).await.unwrap().status(),
+        StatusCode::OK
+    );
 
     let req_s2 = axum::http::Request::builder()
         .method("POST")

@@ -235,7 +235,12 @@ pub(super) fn bucket_key(bucket: &DashboardBucket, timestamp: NaiveDateTime) -> 
     match bucket {
         DashboardBucket::FiveMinutes => {
             let minute = (timestamp.minute() / 5) * 5;
-            format!("{} {:02}:{:02}:00", timestamp.format("%Y-%m-%d"), timestamp.hour(), minute)
+            format!(
+                "{} {:02}:{:02}:00",
+                timestamp.format("%Y-%m-%d"),
+                timestamp.hour(),
+                minute
+            )
         }
         DashboardBucket::Hour => timestamp.format("%Y-%m-%d %H:00:00").to_string(),
         DashboardBucket::Day => timestamp.format("%Y-%m-%d").to_string(),
@@ -876,10 +881,8 @@ fn strip_volatile_ids(input: &str) -> String {
     let mut out = Vec::new();
     for token in input.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '"' | '\''));
-        let looks_like_id = trimmed.len() >= 16
-            && trimmed
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == '-');
+        let looks_like_id =
+            trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         if looks_like_id {
             out.push("<id>");
         } else {
@@ -1243,14 +1246,33 @@ mod tests {
         assert_eq!(bucket_key(&win.bucket, ts), "2026-03-12 14:05:00");
         assert_eq!(bucket_label(&win.bucket, ts), "14:05");
         let rec = make_rec(1, "ch", "m");
-        let trend = build_trend_section(&[rec], &DashboardWindow {
-            range: "1h".to_string(),
-            bucket: DashboardBucket::FiveMinutes,
-            current_start: NaiveDateTime::parse_from_str("2026-03-12 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap(),
-            current_end: NaiveDateTime::parse_from_str("2026-03-12 12:15:00", "%Y-%m-%d %H:%M:%S").unwrap(),
-            previous_start: NaiveDateTime::parse_from_str("2026-03-12 11:45:00", "%Y-%m-%d %H:%M:%S").unwrap(),
-            previous_end: NaiveDateTime::parse_from_str("2026-03-12 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap(),
-        });
+        let trend = build_trend_section(
+            &[rec],
+            &DashboardWindow {
+                range: "1h".to_string(),
+                bucket: DashboardBucket::FiveMinutes,
+                current_start: NaiveDateTime::parse_from_str(
+                    "2026-03-12 12:00:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+                .unwrap(),
+                current_end: NaiveDateTime::parse_from_str(
+                    "2026-03-12 12:15:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+                .unwrap(),
+                previous_start: NaiveDateTime::parse_from_str(
+                    "2026-03-12 11:45:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+                .unwrap(),
+                previous_end: NaiveDateTime::parse_from_str(
+                    "2026-03-12 12:00:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+                .unwrap(),
+            },
+        );
         assert_eq!(trend.unit, "5m");
         let hit = trend.points.iter().find(|p| p.label == "12:05").unwrap();
         assert_eq!(hit.requests, 1);
@@ -1323,6 +1345,10 @@ mod tests {
         assert_eq!(breakdown.by_status_code[0].count, 2);
         assert_eq!(breakdown.top_causes.len(), 1);
         assert_eq!(breakdown.top_causes[0].sample_record_id, 10);
-        assert!(breakdown.top_causes[0].reason.starts_with("403008: Quota exhausted"));
+        assert!(
+            breakdown.top_causes[0]
+                .reason
+                .starts_with("403008: Quota exhausted")
+        );
     }
 }

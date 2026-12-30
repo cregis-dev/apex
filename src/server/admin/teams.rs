@@ -350,7 +350,10 @@ pub(crate) async fn handle_admin_update_team(
 
     let response_json = match commit_config(&state, |cfg| {
         if let Some(ref limit_policy_opt) = payload.limit_policy {
-            let cleaned = limit_policy_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let cleaned = limit_policy_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(name) = cleaned
                 && cfg.limit_policy(name).is_none()
             {
