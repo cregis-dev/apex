@@ -693,19 +693,13 @@ fn is_meaningful_stream_content(json: &Value) -> bool {
     }
 
     // Gemini native streaming chunk
-    if json
-        .get("candidates")
+    json.get("candidates")
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
         .and_then(|cand| cand.get("content"))
         .and_then(|c| c.get("parts"))
         .and_then(|p| p.as_array())
         .is_some_and(|arr| !arr.is_empty())
-    {
-        return true;
-    }
-
-    false
 }
 
 fn route_label(route: RouteKind) -> &'static str {
