@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import Icon from '../components/Icon.tsx'
 import Modal from '../components/Modal.tsx'
+import ConfirmDialog from '../components/ConfirmDialog.tsx'
+import PageHeader from '../components/PageHeader.tsx'
 import Field from '../components/Field.tsx'
 import { FormError } from '../components/AuthCard.tsx'
 import { useToast } from '../components/Toast.tsx'
@@ -106,14 +108,16 @@ export default function AdminsPage() {
     return (
       <>
         <Topbar breadcrumbs={[{ label: 'Platform' }, { label: 'Administrators' }]} />
-        <div className="page-pad" style={{ maxWidth: 960 }}>
-          <div className="page-head">
-            <h1 className="page-title">Administrators</h1>
-            <p className="page-sub">
-              No administrator exists yet. Run <code>apex admin invite --email you@example.com</code> on the
-              gateway host to create the owner.
-            </p>
-          </div>
+        <div className="page-pad page-pad-narrow">
+          <PageHeader
+            title="Administrators"
+            subtitle={
+              <>
+                No administrator exists yet. Run <code>apex admin invite --email you@example.com</code> on the
+                gateway host to create the owner.
+              </>
+            }
+          />
         </div>
       </>
     )
@@ -289,30 +293,18 @@ export default function AdminsPage() {
         )}
       </Modal>
 
-      <Modal
+      <ConfirmDialog
         open={!!confirmRemove}
-        onClose={() => setConfirmRemove(null)}
+        onCancel={() => setConfirmRemove(null)}
         title="Remove administrator"
-        width={440}
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setConfirmRemove(null)}>Cancel</button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ background: 'var(--err)', borderColor: 'var(--err)' }}
-              disabled={removeMutation.isPending}
-              onClick={() => confirmRemove && removeMutation.mutate(confirmRemove.id)}
-            >
-              Remove
-            </button>
-          </>
+        confirmLabel="Remove"
+        danger
+        busy={removeMutation.isPending}
+        onConfirm={() => confirmRemove && removeMutation.mutate(confirmRemove.id)}
+        description={
+          <>Remove <b>{confirmRemove?.email}</b>? Their passkeys are deleted and any open session ends immediately.</>
         }
-      >
-        <p style={{ fontSize: 13, margin: 0, lineHeight: 1.5 }}>
-          Remove <b>{confirmRemove?.email}</b>? Their passkeys are deleted and any open session ends immediately.
-        </p>
-      </Modal>
+      />
     </>
   )
 }

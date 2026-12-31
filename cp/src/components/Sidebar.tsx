@@ -4,14 +4,14 @@ import { useQuery } from '@tanstack/react-query'
 import Icon, { type IconName } from './Icon.tsx'
 import { api } from '../lib/api.ts'
 import { useSession } from '../lib/session.ts'
+import { useShell } from '../lib/shell.tsx'
+import { useTheme } from '../lib/theme.tsx'
 
 interface NavItem {
   id: string
   label: string
   icon: IconName
-  badge?: string
   live?: boolean
-  /** Only shown when the backend reports `profiling_enabled` (see /api/cp/info). */
   requiresProfiling?: boolean
 }
 
@@ -42,9 +42,8 @@ const NAV: NavSection[] = [
   {
     section: 'Access',
     items: [
-      // Route id stays 'teams' (wire/URL); the label reflects that each key is a user.
       { id: 'teams', label: 'Users', icon: 'users' },
-      { id: 'limits', label: 'Rate Limits', icon: 'gauge' },
+      { id: 'limits', label: 'Policies & Limits', icon: 'gauge' },
       { id: 'governance', label: 'Governance', icon: 'shield', requiresProfiling: true },
     ],
   },
@@ -61,11 +60,30 @@ export default function Sidebar() {
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
   const accountRef = useRef<HTMLDivElement>(null)
+  const { collapsed, mobileOpen, setMobileOpen } = useShell()
+  const { theme, toggleTheme } = useTheme()
+  const { status, signOut: endSession } = useSession()
+  const me = status.me
+  const initials = me ? me.email.slice(0, 2).toUpperCase() : 'AP'
+
   const { data: info } = useQuery({
     queryKey: ['cpInfo'],
     queryFn: api.cpInfo,
     staleTime: 60_000,
   })
+
+  useEffect(() => {
+    setMobileOpen(false)
+  }, [location.pathname, setMobileOpen])
+
+  useEffect(() => {
+    if (!mobileOpen) return
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setMobileOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [mobileOpen, setMobileOpen])
 
   useEffect(() => {
     if (!menuOpen) return
@@ -76,219 +94,222 @@ export default function Sidebar() {
     return () => window.removeEventListener('mousedown', handler)
   }, [menuOpen])
 
-  const { status, signOut: endSession } = useSession()
-  const me = status.me
-  const initials = me ? me.email.slice(0, 2).toUpperCase() : 'AP'
-
   function signOut() {
     setMenuOpen(false)
     void endSession()
   }
 
   return (
-    <nav style={{
-      width: 232, flexShrink: 0,
-      background: 'var(--bg-soft)',
-      borderRight: '1px solid var(--border)',
-      display: 'flex', flexDirection: 'column',
-      position: 'sticky', top: 0, height: '100vh',
-      overflowY: 'auto',
-    }}>
-      {/* Brand */}
-      <div style={{ padding: '18px 16px 16px', borderBottom: '1px solid var(--border)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+    <>
+      <div
+        className={`sb-mobile-backdrop${mobileOpen ? ' is-open' : ''}`}
+        onClick={() => setMobileOpen(false)}
+      />
+      <nav
+        className={`app-sidebar${collapsed ? ' is-collapsed' : ''}${mobileOpen ? ' is-mobile-open' : ''}`}
+        aria-label="Primary navigation"
+      >
+        {/* Brand */}
+        <div
+          className="sb-brand"
+          style={{
+            display: 'flex', alignItems: 'center', gap: 10,
+            padding: '10px 16px', height: 52, flexShrink: 0,
+            borderBottom: '1px solid var(--border)',
+          }}
+        >
           <div style={{
-            width: 32, height: 32, borderRadius: 8,
-            background: 'var(--brand)', display: 'flex',
+            width: 30, height: 30, borderRadius: 8,
+            background: 'var(--brand)', display: 'flex', flexShrink: 0,
             alignItems: 'center', justifyContent: 'center',
           }}>
-            <Icon name="logo" size={16} style={{ color: '#fff' }} />
+            <Icon name="logo" size={16} style={{ color: 'var(--brand-fg)' }} />
           </div>
-          <div>
+          <div className="sb-hide" style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 700, fontSize: 14, letterSpacing: '-0.01em', lineHeight: 1.2 }}>Apex</div>
             <div style={{ fontSize: 10, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--muted)', fontWeight: 500 }}>Control Plane</div>
           </div>
         </div>
-      </div>
 
-      {/* Nav sections */}
-      <div style={{ flex: 1, padding: '8px 8px' }}>
-        {NAV.map((section) => {
-          const items = section.items.filter(
-            (item) => !item.requiresProfiling || info?.profiling_enabled
-          )
-          if (items.length === 0) return null
-          return (
-          <div key={section.section} style={{ marginBottom: 8 }}>
-            <div style={{
-              fontSize: 10.5, fontWeight: 500, textTransform: 'uppercase',
-              letterSpacing: '0.06em', color: 'var(--muted)',
-              padding: '10px 8px 4px',
-            }}>
-              {section.section}
-            </div>
-            {items.map((item) => {
-              const active = location.pathname === `/${item.id}`
-              return (
-                <NavLink
-                  key={item.id}
-                  to={`/${item.id}`}
+        {/* Nav sections */}
+        <div style={{ flex: 1, padding: '8px', overflowY: 'auto' }}>
+          {NAV.map((section) => {
+            const items = section.items.filter(
+              (item) => !item.requiresProfiling || info?.profiling_enabled
+            )
+            if (items.length === 0) return null
+            return (
+              <div key={section.section} style={{ marginBottom: 8 }}>
+                <div
+                  className="sb-section-label"
                   style={{
-                    display: 'flex', alignItems: 'center', gap: 9,
-                    padding: '7px 10px', borderRadius: 'var(--r-sm)',
-                    fontSize: 13, fontWeight: active ? 500 : 400,
-                    color: active ? 'var(--ink)' : 'var(--ink-2)',
-                    background: active ? 'var(--surface)' : 'transparent',
-                    boxShadow: active ? 'var(--shadow-xs)' : 'none',
-                    border: active ? '1px solid var(--border)' : '1px solid transparent',
-                    marginBottom: 1, textDecoration: 'none',
-                    transition: 'background 100ms',
+                    fontSize: 10.5, fontWeight: 500, textTransform: 'uppercase',
+                    letterSpacing: '0.06em', color: 'var(--muted)',
+                    padding: '10px 8px 4px',
                   }}
                 >
-                  <Icon
-                    name={item.icon}
-                    size={15}
-                    style={{ color: active ? 'var(--brand)' : 'var(--muted)', flexShrink: 0 }}
-                  />
-                  <span style={{ flex: 1 }}>{item.label}</span>
-                  {item.live && (
-                    <span style={{
-                      width: 6, height: 6, borderRadius: '50%',
-                      background: 'var(--err)',
-                      animation: 'blink-rec 1.4s ease-in-out infinite',
-                    }} />
-                  )}
-                </NavLink>
-              )
-            })}
-          </div>
-          )
-        })}
-      </div>
-
-      {/* Account / account menu (bottom-left) */}
-      <div ref={accountRef} style={{ position: 'relative', padding: 8, borderTop: '1px solid var(--border)' }}>
-        {menuOpen && (
-          <div
-            style={{
-              position: 'absolute', left: 8, right: 8, bottom: 'calc(100% - 2px)',
-              background: 'var(--surface)', border: '1px solid var(--border)',
-              borderRadius: 'var(--r-md)', boxShadow: 'var(--shadow-md)',
-              padding: 8, zIndex: 20, marginBottom: 6,
-            }}
-          >
-            {info && (
-              <div style={{
-                padding: '8px 10px 12px', borderBottom: '1px solid var(--divider)',
-                marginBottom: 6, fontSize: 11, color: 'var(--muted)',
-              }}>
-                {info.channels} channels · {info.routers} routers · {info.teams} users
+                  <span className="sb-hide">{section.section}</span>
+                  {collapsed && <span style={{ display: 'none' }} aria-hidden>·</span>}
+                </div>
+                {items.map((item) => {
+                  const active = location.pathname === `/${item.id}`
+                  return (
+                    <NavLink
+                      key={item.id}
+                      to={`/${item.id}`}
+                      title={collapsed ? item.label : undefined}
+                      className={`sb-item${active ? ' is-active' : ''}`}
+                    >
+                      <Icon
+                        name={item.icon}
+                        size={15}
+                        style={{ color: active ? 'var(--brand)' : 'var(--muted)', flexShrink: 0 }}
+                      />
+                      <span className="sb-hide" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {item.label}
+                      </span>
+                      {item.live && (
+                        <span
+                          className="sb-hide"
+                          style={{
+                            width: 6, height: 6, borderRadius: '50%',
+                            background: 'var(--err)', flexShrink: 0,
+                            animation: 'blink-rec 1.4s ease-in-out infinite',
+                          }}
+                        />
+                      )}
+                    </NavLink>
+                  )
+                })}
               </div>
-            )}
-            {me && (
-            <button
-              type="button"
-              onClick={() => { setMenuOpen(false); window.location.hash = '#/profile' }}
+            )
+          })}
+        </div>
+
+        {/* Gateway Health Bar */}
+        {info && (
+          <div style={{ padding: '8px 8px 0', borderTop: '1px solid var(--border)' }}>
+            <div
+              className="sb-status"
+              title={`Gateway v${info.version} · ${info.channels} channels · ${info.routers} routers · ${info.hot_reload ? 'Hot reload active' : 'Hot reload off'}`}
               style={{
-                display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-                padding: '7px 10px', borderRadius: 'var(--r-sm)', border: 'none',
-                background: 'transparent', color: 'var(--ink)', fontSize: 13,
-                cursor: 'pointer', textAlign: 'left',
+                display: 'flex', alignItems: 'center', gap: 8,
+                padding: '7px 10px', borderRadius: 'var(--r-sm)',
+                background: 'var(--surface-2)', border: '1px solid var(--border)',
+                fontSize: 11, color: 'var(--muted)',
               }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--surface-2)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
             >
-              <Icon name="key" size={13} style={{ color: 'var(--muted)' }} />
-              Profile
-            </button>
-            )}
-            <button
-              type="button"
-              onClick={() => { setMenuOpen(false); window.location.hash = '#/settings' }}
-              style={{
-                display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-                padding: '7px 10px', borderRadius: 'var(--r-sm)', border: 'none',
-                background: 'transparent', color: 'var(--ink)', fontSize: 13,
-                cursor: 'pointer', textAlign: 'left',
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--surface-2)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
-            >
-              <Icon name="settings" size={13} style={{ color: 'var(--muted)' }} />
-              Settings
-            </button>
-            {me && (
-            <button
-              type="button"
-              onClick={signOut}
-              style={{
-                display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-                padding: '7px 10px', borderRadius: 'var(--r-sm)', border: 'none',
-                background: 'transparent', color: 'var(--err)', fontSize: 13,
-                cursor: 'pointer', textAlign: 'left',
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--err-soft)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
-            >
-              <Icon name="external" size={13} />
-              Sign out
-            </button>
-            )}
+              <span className={`dot ${info.hot_reload ? 'dot-ok' : 'dot-muted'}`} />
+              <span className="sb-hide mono ellipsis">
+                v{info.version} · {info.channels} ch · {info.routers} rt
+              </span>
+            </div>
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => setMenuOpen((o) => !o)}
-          aria-label="Account menu"
-          aria-expanded={menuOpen}
+        {/* Account menu */}
+        <div
+          ref={accountRef}
           style={{
-            display: 'flex', alignItems: 'center', gap: 9, width: '100%',
-            padding: '6px 8px', borderRadius: 'var(--r-sm)',
-            border: '1px solid transparent',
-            background: menuOpen ? 'var(--surface)' : 'transparent',
-            boxShadow: menuOpen ? 'var(--shadow-xs)' : 'none',
-            cursor: 'pointer', textAlign: 'left',
+            position: 'relative',
+            padding: 8,
+            borderTop: info ? undefined : '1px solid var(--border)',
           }}
-          onMouseEnter={(e) => { if (!menuOpen) e.currentTarget.style.background = 'var(--surface)' }}
-          onMouseLeave={(e) => { if (!menuOpen) e.currentTarget.style.background = 'transparent' }}
         >
-          <div style={{ position: 'relative', flexShrink: 0 }}>
+          {menuOpen && (
+            <div
+              className="card"
+              style={{
+                position: 'absolute', left: 8, bottom: 'calc(100% + 2px)',
+                width: 216, boxShadow: 'var(--shadow-md)',
+                padding: 6, zIndex: 40,
+              }}
+            >
+              {info && (
+                <div style={{
+                  padding: '6px 10px 8px', borderBottom: '1px solid var(--divider)',
+                  marginBottom: 4, fontSize: 11, color: 'var(--muted)',
+                }}>
+                  {info.channels} channels · {info.routers} routers · {info.teams} users
+                </div>
+              )}
+              {me && (
+                <button
+                  type="button"
+                  onClick={() => { setMenuOpen(false); window.location.hash = '#/profile' }}
+                  className="sb-item"
+                  style={{ width: '100%', padding: '7px 10px', justifyContent: 'flex-start' }}
+                >
+                  <Icon name="key" size={13} style={{ color: 'var(--muted)' }} />
+                  Profile
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => { setMenuOpen(false); window.location.hash = '#/settings' }}
+                className="sb-item"
+                style={{ width: '100%', padding: '7px 10px', justifyContent: 'flex-start' }}
+              >
+                <Icon name="settings" size={13} style={{ color: 'var(--muted)' }} />
+                Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => { toggleTheme(); setMenuOpen(false) }}
+                className="sb-item"
+                style={{ width: '100%', padding: '7px 10px', justifyContent: 'flex-start' }}
+              >
+                <Icon name={theme === 'light' ? 'moon' : 'sun'} size={13} style={{ color: 'var(--muted)' }} />
+                Switch to {theme === 'light' ? 'Dark' : 'Light'}
+              </button>
+              {me && (
+                <button
+                  type="button"
+                  onClick={signOut}
+                  className="sb-item"
+                  style={{ width: '100%', padding: '7px 10px', justifyContent: 'flex-start', color: 'var(--err)' }}
+                >
+                  <Icon name="external" size={13} />
+                  Sign out
+                </button>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setMenuOpen((o) => !o)}
+            aria-label="Account menu"
+            aria-expanded={menuOpen}
+            className="sb-account"
+            style={{
+              display: 'flex', alignItems: 'center', gap: 9, width: '100%',
+              padding: '6px 8px', borderRadius: 'var(--r-sm)',
+              border: menuOpen ? '1px solid var(--border)' : '1px solid transparent',
+              background: menuOpen ? 'var(--surface)' : 'transparent',
+              boxShadow: menuOpen ? 'var(--shadow-xs)' : 'none',
+              textAlign: 'left',
+            }}
+          >
             <div style={{
-              width: 28, height: 28, borderRadius: '50%',
-              background: 'oklch(0.75 0.02 60)',
+              width: 28, height: 28, borderRadius: 7, flexShrink: 0,
+              background: 'var(--brand-soft)', color: 'var(--brand-ink)',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              color: '#fff', fontSize: 11, fontWeight: 600,
+              fontSize: 11, fontWeight: 700,
             }}>
               {initials}
             </div>
-            <span
-              title={info ? 'Gateway online' : 'Connecting…'}
-              style={{
-                position: 'absolute', right: -1, bottom: -1,
-                width: 9, height: 9, borderRadius: '50%',
-                background: info ? 'var(--ok)' : 'var(--muted-2)',
-                border: '2px solid var(--bg-soft)',
-              }}
-            />
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{
-              fontSize: 13, fontWeight: 600, color: 'var(--ink)',
-              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-            }}>
-              {me ? me.email : 'Apex Gateway'}
+            <div className="sb-hide" style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 500 }} className="ellipsis">
+                {me ? me.email : 'Apex Admin'}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--muted)' }} className="ellipsis">
+                {me ? `${me.role} · Passkey` : 'Key / Open mode'}
+              </div>
             </div>
-            <div style={{
-              fontSize: 11, color: 'var(--muted)',
-              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-            }}>
-              {me ? `${me.role} · ${info ? `v${info.version}` : '—'}` : info ? `v${info.version}` : '—'}
-            </div>
-          </div>
-          <Icon name="more" size={15} style={{ color: 'var(--muted)', flexShrink: 0 }} />
-        </button>
-      </div>
-    </nav>
+          </button>
+        </div>
+      </nav>
+    </>
   )
 }

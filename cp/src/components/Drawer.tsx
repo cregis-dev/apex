@@ -24,12 +24,16 @@ export default function Drawer({ open, onClose, title, sub, children, width = 56
     <div
       style={{
         position: 'fixed', inset: 0, zIndex: 800,
-        background: 'rgba(40,25,15,0.4)',
+        paddingTop: 'var(--top-banner-height, 0px)',
+        background: 'var(--backdrop)',
         display: 'flex', justifyContent: 'flex-end',
       }}
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         style={{
           width, maxWidth: '100vw',
           background: 'var(--surface)',
@@ -48,7 +52,7 @@ export default function Drawer({ open, onClose, title, sub, children, width = 56
             <div style={{ fontWeight: 600, fontSize: 15 }}>{title}</div>
             {sub && <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>}
           </div>
-          <button className="btn btn-ghost btn-sm" onClick={onClose} style={{ padding: '0 6px', marginLeft: 8 }}>
+          <button type="button" aria-label="Close" className="btn btn-ghost btn-sm" onClick={onClose} style={{ padding: '0 6px', marginLeft: 8 }}>
             <Icon name="x" size={16} />
           </button>
         </div>

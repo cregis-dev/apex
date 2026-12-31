@@ -3,6 +3,7 @@ import { Navigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import Icon from '../components/Icon.tsx'
+import PageHeader from '../components/PageHeader.tsx'
 import { useToast } from '../components/Toast.tsx'
 import { api, authApi, errorMessage } from '../lib/api.ts'
 import { useSession } from '../lib/session.ts'
@@ -81,11 +82,11 @@ export default function ProfilePage() {
   return (
     <>
       <Topbar breadcrumbs={[{ label: 'Account' }, { label: 'Profile' }]} />
-      <div className="page-pad" style={{ maxWidth: 880 }}>
-        <div className="page-head">
-          <h1 className="page-title">Profile</h1>
-          <p className="page-sub">Your administrator account and registered passkeys.</p>
-        </div>
+      <div className="page-pad page-pad-narrow">
+        <PageHeader
+          title="Profile"
+          subtitle="Your administrator account and registered passkeys."
+        />
 
         <div className="card" style={{ marginBottom: 16 }}>
           <div style={{ padding: '14px 20px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: 14 }}>

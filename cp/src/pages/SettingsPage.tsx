@@ -1,6 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import StatusPill from '../components/StatusPill.tsx'
+import PageHeader from '../components/PageHeader.tsx'
+import SectionCard from '../components/SectionCard.tsx'
+import { TableSkeleton } from '../components/Skeleton.tsx'
 import { api } from '../lib/api.ts'
 
 interface RowProps { label: string; children: React.ReactNode }
@@ -23,12 +26,9 @@ function Mono({ children }: { children: React.ReactNode }) {
 interface GroupProps { title: string; children: React.ReactNode }
 function Group({ title, children }: GroupProps) {
   return (
-    <div className="card" style={{ marginBottom: 16 }}>
-      <div style={{ padding: '14px 20px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: 14 }}>
-        {title}
-      </div>
-      <div style={{ padding: '0 20px' }}>{children}</div>
-    </div>
+    <SectionCard title={title} style={{ marginBottom: 16 }}>
+      <div style={{ padding: '0 18px' }}>{children}</div>
+    </SectionCard>
   )
 }
 
@@ -43,17 +43,13 @@ export default function SettingsPage() {
   return (
     <>
       <Topbar breadcrumbs={[{ label: 'Platform' }, { label: 'Settings' }]} />
-      <div className="page-pad" style={{ maxWidth: 880 }}>
-        <div className="page-head">
-          <h1 className="page-title">Settings</h1>
-          <p className="page-sub">Gateway-level configuration, integrations, and audit.</p>
-        </div>
+      <div className="page-pad page-pad-narrow">
+        <PageHeader
+          title="Settings"
+          subtitle="Gateway-level configuration, integrations, and audit."
+        />
 
-        {isLoading && (
-          <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
-            <span className="spinner" style={{ width: 20, height: 20 }} />
-          </div>
-        )}
+        {isLoading && <TableSkeleton rows={6} />}
 
         {!isLoading && (
           <>
@@ -141,12 +137,6 @@ export default function SettingsPage() {
               <Row label="Metrics path">
                 <Mono>/metrics</Mono>
               </Row>
-            </Group>
-
-            <Group title="MCP Servers">
-              <div style={{ padding: '14px 0', color: 'var(--muted)', fontSize: 13 }}>
-                MCP server configuration is managed via the gateway config file.
-              </div>
             </Group>
           </>
         )}

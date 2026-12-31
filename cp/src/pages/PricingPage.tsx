@@ -375,7 +375,7 @@ export default function PricingPage() {
         footer={
           <>
             <button className="btn btn-sm" onClick={() => setPendingDelete(null)} disabled={save.isPending}>Cancel</button>
-            <button className="btn btn-sm" style={{ background: 'var(--err)', color: '#fff', borderColor: 'transparent' }} disabled={save.isPending} onClick={() => pendingDelete && persist(rules.filter((r) => r.name !== pendingDelete))}>
+            <button className="btn btn-sm btn-danger" disabled={save.isPending} onClick={() => pendingDelete && persist(rules.filter((r) => r.name !== pendingDelete))}>
               {save.isPending ? <span className="spinner" style={{ width: 12, height: 12 }} /> : <Icon name="trash" size={13} />}
               Delete rule
             </button>

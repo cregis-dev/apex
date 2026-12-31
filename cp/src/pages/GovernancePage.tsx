@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
+import PageHeader from '../components/PageHeader.tsx'
 import Empty from '../components/Empty.tsx'
 import Icon from '../components/Icon.tsx'
 import StatusPill from '../components/StatusPill.tsx'
 import Modal from '../components/Modal.tsx'
 import RateLimitEditor from '../components/RateLimitEditor.tsx'
-import FiltersBar, { DEFAULT_FILTERS, filterValuesToParams, type FilterValues } from '../components/FiltersBar.tsx'
+import FiltersBar, { DEFAULT_FILTERS, RangePicker, filterValuesToParams, type FilterValues } from '../components/FiltersBar.tsx'
 import { useToast } from '../components/Toast.tsx'
 import { api } from '../lib/api.ts'
 import type { AdminTeam, BehaviorMember, BehaviorFlag, RateLimit } from '../lib/types.ts'
@@ -149,12 +150,8 @@ function MemberCard({
             </button>
             <button
               type="button"
-              className="btn btn-sm"
-              style={
-                suggested === 'disable'
-                  ? { background: 'var(--err)', color: '#fff', border: 'none' }
-                  : { color: 'var(--err)' }
-              }
+              className={`btn btn-sm${suggested === 'disable' ? ' btn-danger' : ''}`}
+              style={suggested === 'disable' ? undefined : { color: 'var(--err)' }}
               onClick={() => onDisable(team)}
             >
               <Icon name="pause" size={13} /> Disable user
@@ -184,16 +181,17 @@ export default function GovernancePage() {
   })
   // Managed users, to resolve each flagged member's current enabled/limit state.
   const { data: teamsData } = useQuery({ queryKey: ['teams'], queryFn: api.teams })
+  const { data: policiesData } = useQuery({ queryKey: ['limitPolicies'], queryFn: api.limitPolicies })
   const teamById = new Map((teamsData?.data ?? []).map((t) => [t.id, t]))
 
   const rateLimitMutation = useMutation({
-    mutationFn: ({ id, rate_limit }: { id: string; rate_limit: RateLimit | null }) =>
-      api.updateTeam(id, { rate_limit }),
+    mutationFn: ({ id, limit_policy, rate_limit }: { id: string; limit_policy: string | null; rate_limit: RateLimit | null }) =>
+      api.updateTeam(id, { limit_policy, rate_limit }),
     onSuccess: (updated) => {
       void qc.invalidateQueries({ queryKey: ['teams'] })
+      void qc.invalidateQueries({ queryKey: ['limitPolicies'] })
       void qc.invalidateQueries({ queryKey: ['analytics'] })
-      const has = updated.policy.rate_limit?.rpm != null || updated.policy.rate_limit?.tpm != null
-      push(`Rate limit ${has ? 'applied' : 'removed'} for "${updated.id}"`, 'ok')
+      push(`Policy & limits updated for "${updated.id}"`, 'ok')
       setRlTeam(null)
     },
     onError: (err: unknown) => {
@@ -222,13 +220,19 @@ export default function GovernancePage() {
     <>
       <Topbar breadcrumbs={[{ label: 'Access' }, { label: 'Governance' }]} />
       <div className="page-pad">
-        <div className="page-head">
-          <h1 className="page-title">Governance</h1>
-          <p className="page-sub">Behavior profiling flags waste-type abuse — loops, retry storms, idle spinning, off-hours automation — for you to review and act on.</p>
-        </div>
+        <PageHeader
+          title="Governance"
+          subtitle="Behavior profiling flags waste-type abuse — loops, retry storms, idle spinning, off-hours automation — for you to review and act on."
+          actions={
+            <RangePicker
+              value={filters.range}
+              onChange={(range) => setFilters((prev) => ({ ...prev, range }))}
+            />
+          }
+        />
 
-        <div className="card" style={{ padding: '12px 16px', marginBottom: 16, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <FiltersBar values={filters} options={data?.filter_options} onChange={setFilters} />
+        <div style={{ marginBottom: 16 }}>
+          <FiltersBar values={filters} options={data?.filter_options} onChange={setFilters} showRange={false} />
         </div>
 
         {isLoading && (
@@ -290,12 +294,16 @@ export default function GovernancePage() {
       {rlTeam && (
         <RateLimitEditor
           team={rlTeam}
+          policies={policiesData?.policies ?? []}
+          defaultPolicy={policiesData?.default_policy ?? null}
+          groupBindings={policiesData?.group_bindings ?? {}}
+          periodUsage={policiesData?.usage?.[rlTeam.id]}
           busy={rateLimitMutation.isPending}
           error={rlError}
           onCancel={() => setRlTeam(null)}
-          onSubmit={(rate_limit) => {
+          onSubmit={(payload) => {
             setRlError(undefined)
-            rateLimitMutation.mutate({ id: rlTeam.id, rate_limit })
+            rateLimitMutation.mutate({ id: rlTeam.id, ...payload })
           }}
         />
       )}
@@ -313,8 +321,7 @@ export default function GovernancePage() {
                 Cancel
               </button>
               <button
-                className="btn btn-sm"
-                style={{ background: 'var(--err)', color: '#fff', border: 'none' }}
+                className="btn btn-sm btn-danger"
                 disabled={disableMutation.isPending}
                 onClick={() => {
                   setDisableError(undefined)

@@ -1,4 +1,5 @@
 import Icon from './Icon.tsx'
+import { useTheme } from '../lib/theme.tsx'
 
 interface AuthCardProps {
   title: string
@@ -9,12 +10,25 @@ interface AuthCardProps {
 
 /** Centered brand + card layout shared by the sign-in / setup / invite screens. */
 export default function AuthCard({ title, subtitle, children, footer }: AuthCardProps) {
+  const { theme, toggleTheme } = useTheme()
+
   return (
     <div style={{
       minHeight: '100vh', display: 'flex',
       alignItems: 'center', justifyContent: 'center',
-      background: 'var(--bg)', padding: 16,
+      background: 'var(--bg)', padding: 16, position: 'relative',
     }}>
+      <button
+        type="button"
+        className="btn btn-sm"
+        onClick={toggleTheme}
+        style={{ position: 'absolute', top: 16, right: 16 }}
+        title="Switch light / dark theme"
+      >
+        <Icon name={theme === 'light' ? 'moon' : 'sun'} size={13} />
+        {theme === 'light' ? 'Dark' : 'Light'}
+      </button>
+
       <div style={{ width: 380, maxWidth: '100%' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 32, justifyContent: 'center' }}>
           <div style={{
@@ -22,7 +36,7 @@ export default function AuthCard({ title, subtitle, children, footer }: AuthCard
             background: 'var(--brand)',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
           }}>
-            <Icon name="logo" size={18} style={{ color: '#fff' }} />
+            <Icon name="logo" size={18} style={{ color: 'var(--brand-fg)' }} />
           </div>
           <div>
             <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: '-0.01em' }}>Apex</div>
@@ -67,7 +81,7 @@ export function Notice({ children }: { children: React.ReactNode }) {
   return (
     <div style={{
       padding: '8px 12px', borderRadius: 'var(--r-sm)',
-      background: 'var(--warn-soft)', color: 'oklch(0.42 0.1 70)',
+      background: 'var(--warn-soft)', color: 'var(--warn-ink)',
       fontSize: 12.5, marginBottom: 14, lineHeight: 1.45,
     }}>
       {children}

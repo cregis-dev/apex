@@ -37,6 +37,100 @@ pub struct Config {
     /// off: no request fingerprinting, no rollup aggregation, no governance UI.
     #[serde(default)]
     pub profiling: Option<Profiling>,
+    /// Reusable rate-limit and quota policy templates referenced by teams,
+    /// groups, or `default_limit_policy`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_policies: Vec<LimitPolicy>,
+    /// Default policy binding per group (`team.group` → policy name).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub group_limit_policies: HashMap<String, String>,
+    /// Global fallback policy name when neither the user nor its group has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_limit_policy: Option<String>,
+}
+
+impl Config {
+    pub fn limit_policy(&self, name: &str) -> Option<&LimitPolicy> {
+        self.limit_policies.iter().find(|p| p.name == name)
+    }
+
+    /// Resolve the effective rate-limit and quota rules for a team.
+    /// Precedence: user inline override > user bound policy > group policy >
+    /// global default policy > none.
+    pub fn resolve_effective_limit(&self, team: &Team) -> EffectiveLimit {
+        let mut eff = EffectiveLimit {
+            source: "none",
+            ..EffectiveLimit::default()
+        };
+
+        let apply_base = |eff: &mut EffectiveLimit, p: &LimitPolicy, src: &'static str| {
+            eff.source = src;
+            eff.policy_name = Some(p.name.clone());
+            eff.mode = p.mode;
+            eff.rpm = p.rpm.filter(|&v| v > 0).map(|v| v as u32);
+            eff.tpm = p.tpm.filter(|&v| v > 0).map(|v| v as u32);
+            eff.rpd = p.rpd.filter(|&v| v > 0);
+            eff.tpd = p.tpd.filter(|&v| v > 0);
+            eff.rpmo = p.rpmo.filter(|&v| v > 0);
+            eff.tpmo = p.tpmo.filter(|&v| v > 0);
+        };
+
+        if let Some(name) = team
+            .policy
+            .limit_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(policy) = self.limit_policy(name)
+        {
+            apply_base(&mut eff, policy, "user_policy");
+        } else if let Some(group) = team
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(name) = self.group_limit_policies.get(group)
+            && let Some(policy) = self.limit_policy(name)
+        {
+            apply_base(&mut eff, policy, "group_policy");
+        } else if let Some(name) = self
+            .default_limit_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(policy) = self.limit_policy(name)
+        {
+            apply_base(&mut eff, policy, "default_policy");
+        }
+
+        if let Some(rl) = team.policy.rate_limit.as_ref().filter(|rl| !rl.is_empty()) {
+            if let Some(v) = rl.rpm.filter(|&v| v > 0) {
+                eff.rpm = Some(v as u32);
+            }
+            if let Some(v) = rl.tpm.filter(|&v| v > 0) {
+                eff.tpm = Some(v as u32);
+            }
+            if let Some(v) = rl.rpd.filter(|&v| v > 0) {
+                eff.rpd = Some(v);
+            }
+            if let Some(v) = rl.tpd.filter(|&v| v > 0) {
+                eff.tpd = Some(v);
+            }
+            if let Some(v) = rl.rpmo.filter(|&v| v > 0) {
+                eff.rpmo = Some(v);
+            }
+            if let Some(v) = rl.tpmo.filter(|&v| v > 0) {
+                eff.tpmo = Some(v);
+            }
+            eff.source = if eff.policy_name.is_some() {
+                "custom_override"
+            } else {
+                "custom"
+            };
+        }
+
+        eff
+    }
 }
 
 /// Controls pruning of usage history and request/error/latency metrics so the
@@ -221,6 +315,9 @@ pub struct TeamPolicy {
     pub allowed_routers: Vec<String>,
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
+    /// Named policy from `config.limit_policies`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_policy: Option<String>,
     #[serde(default)]
     pub rate_limit: Option<TeamRateLimit>,
 }
@@ -257,10 +354,181 @@ impl TeamPolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamRateLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpm: Option<i32>,
+    /// Daily request limit (local calendar day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpd: Option<u64>,
+    /// Daily token limit (input + output tokens, local calendar day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpd: Option<u64>,
+    /// Monthly request limit (local calendar month).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpmo: Option<u64>,
+    /// Monthly token limit (input + output tokens, local calendar month).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpmo: Option<u64>,
+}
+
+impl TeamRateLimit {
+    pub fn is_empty(&self) -> bool {
+        self.rpm.is_none_or(|v| v <= 0)
+            && self.tpm.is_none_or(|v| v <= 0)
+            && self.rpd.is_none_or(|v| v == 0)
+            && self.tpd.is_none_or(|v| v == 0)
+            && self.rpmo.is_none_or(|v| v == 0)
+            && self.tpmo.is_none_or(|v| v == 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitPolicyMode {
+    #[default]
+    Enforce,
+    Warn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LimitPolicy {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mode: LimitPolicyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpmo: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpmo: Option<u64>,
+}
+
+impl LimitPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        let name = self.name.as_str();
+        if name.is_empty() || name.trim() != name {
+            return Err("policy name must be non-empty without leading/trailing whitespace".into());
+        }
+        if name.len() > 64 {
+            return Err("policy name must be at most 64 characters".into());
+        }
+        if name.contains('/') {
+            return Err("policy name must not contain '/'".into());
+        }
+        if matches!(name, "bindings" | "init-templates" | "simulate") {
+            return Err(format!(
+                "policy name '{name}' is reserved for an API endpoint"
+            ));
+        }
+        if let Some(rpm) = self.rpm
+            && rpm < 0
+        {
+            return Err(format!("policy '{name}': rpm must be >= 0"));
+        }
+        if let Some(tpm) = self.tpm
+            && tpm < 0
+        {
+            return Err(format!("policy '{name}': tpm must be >= 0"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct EffectiveLimit {
+    /// "none" | "custom" | "user_policy" | "group_policy" | "default_policy" | "custom_override"
+    pub source: &'static str,
+    pub policy_name: Option<String>,
+    pub mode: LimitPolicyMode,
+    pub rpm: Option<u32>,
+    pub tpm: Option<u32>,
+    pub rpd: Option<u64>,
+    pub tpd: Option<u64>,
+    pub rpmo: Option<u64>,
+    pub tpmo: Option<u64>,
+}
+
+impl EffectiveLimit {
+    pub fn has_any_limit(&self) -> bool {
+        self.rpm.is_some()
+            || self.tpm.is_some()
+            || self.rpd.is_some()
+            || self.tpd.is_some()
+            || self.rpmo.is_some()
+            || self.tpmo.is_some()
+    }
+}
+
+/// Recommended starter policies calibrated from production traffic percentiles.
+pub fn default_limit_policy_templates() -> Vec<LimitPolicy> {
+    vec![
+        LimitPolicy {
+            name: "light".to_string(),
+            description: Some("Light / Product / Ops / Trial".to_string()),
+            mode: LimitPolicyMode::Enforce,
+            rpm: Some(15),
+            tpm: Some(200_000),
+            rpd: Some(300),
+            tpd: Some(3_000_000),
+            rpmo: Some(6_000),
+            tpmo: Some(60_000_000),
+        },
+        LimitPolicy {
+            name: "standard".to_string(),
+            description: Some("Standard Developer (IDE / Claude Code)".to_string()),
+            mode: LimitPolicyMode::Enforce,
+            rpm: Some(30),
+            tpm: Some(1_000_000),
+            rpd: Some(1_500),
+            tpd: Some(30_000_000),
+            rpmo: Some(35_000),
+            tpmo: Some(600_000_000),
+        },
+        LimitPolicy {
+            name: "heavy".to_string(),
+            description: Some("Heavy Developer / Multi-Session Agent".to_string()),
+            mode: LimitPolicyMode::Enforce,
+            rpm: Some(80),
+            tpm: Some(3_000_000),
+            rpd: Some(5_000),
+            tpd: Some(120_000_000),
+            rpmo: Some(100_000),
+            tpmo: Some(2_500_000_000),
+        },
+        LimitPolicy {
+            name: "service-cloud".to_string(),
+            description: Some("Automated Service (Cloud Prepaid Guard)".to_string()),
+            mode: LimitPolicyMode::Enforce,
+            rpm: Some(100),
+            tpm: Some(2_000_000),
+            rpd: Some(8_000),
+            tpd: Some(100_000_000),
+            rpmo: Some(200_000),
+            tpmo: Some(2_500_000_000),
+        },
+        LimitPolicy {
+            name: "service-inhouse".to_string(),
+            description: Some("Automated Service (Inhouse Cluster)".to_string()),
+            mode: LimitPolicyMode::Enforce,
+            rpm: Some(120),
+            tpm: Some(5_000_000),
+            rpd: Some(25_000),
+            tpd: Some(1_500_000_000),
+            rpmo: None,
+            tpmo: None,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -891,6 +1159,58 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
         .validate(&config.global.listen)
         .map_err(|e| anyhow::anyhow!("Invalid admin_auth config: {}", e))?;
 
+    // Validate limit_policies (unique non-empty names and valid limits)
+    let mut seen_policies = std::collections::HashSet::new();
+    for policy in &config.limit_policies {
+        policy
+            .validate()
+            .map_err(|e| anyhow::anyhow!("Invalid limit_policies config: {}", e))?;
+        if !seen_policies.insert(policy.name.clone()) {
+            return Err(anyhow::anyhow!(
+                "Invalid limit_policies config: duplicate policy name '{}'",
+                policy.name
+            ));
+        }
+    }
+    if let Some(default_name) = config
+        .default_limit_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !seen_policies.contains(default_name)
+    {
+        return Err(anyhow::anyhow!(
+            "Invalid limit_policies config: default_limit_policy '{}' does not exist",
+            default_name
+        ));
+    }
+    for (group, policy_name) in &config.group_limit_policies {
+        let name = policy_name.trim();
+        if !name.is_empty() && !seen_policies.contains(name) {
+            return Err(anyhow::anyhow!(
+                "Invalid limit_policies config: group_limit_policies['{}'] references unknown policy '{}'",
+                group,
+                name
+            ));
+        }
+    }
+    for team in config.teams.iter() {
+        if let Some(name) = team
+            .policy
+            .limit_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !seen_policies.contains(name)
+        {
+            return Err(anyhow::anyhow!(
+                "Invalid limit_policies config: team '{}' references unknown policy '{}'",
+                team.id,
+                name
+            ));
+        }
+    }
+
     // Migrate legacy configuration to rules
     for router in std::sync::Arc::make_mut(&mut config.routers) {
         if router.rules.is_empty() {
@@ -982,10 +1302,9 @@ pub fn save_config(path: &Path, config: &Config) -> anyhow::Result<()> {
 
     let content = serde_json::to_string_pretty(config)?;
 
-    // Preserve existing permissions when updating an existing regular file;
-    // default new config files to owner-only (0600 on Unix) because they carry
-    // plaintext admin, team, and provider API keys.
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    // Always enforce owner-only permissions (0600 on Unix) because the file
+    // carries plaintext admin, team, and provider API keys — even when
+    // overwriting a pre-existing file that previously had wider permissions.
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1016,10 +1335,6 @@ pub fn save_config(path: &Path, config: &Config) -> anyhow::Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-
-        if let Some(perms) = existing_perms {
-            let _ = file.set_permissions(perms);
-        }
 
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
@@ -1386,5 +1701,117 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_tightens_existing_world_readable_file_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg = config_with(&["sk-real-admin-7f9d3a2e1c8b4f5a"], &[]);
+        super::save_config(&cfg_path, &cfg).unwrap();
+
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "existing 0644 config file must tighten to 0600"
+        );
+    }
+
+    #[test]
+    fn default_limit_policy_templates_are_valid_and_unique() {
+        let templates = super::default_limit_policy_templates();
+        assert_eq!(templates.len(), 5);
+        let mut names = std::collections::HashSet::new();
+        for t in &templates {
+            t.validate().unwrap();
+            assert!(
+                names.insert(t.name.clone()),
+                "duplicate template {}",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_effective_limit_respects_inheritance_and_overrides() {
+        use super::{LimitPolicyMode, Team, TeamPolicy, TeamRateLimit};
+
+        let mut cfg = config_with(&[], &[]);
+        cfg.limit_policies = super::default_limit_policy_templates();
+        cfg.default_limit_policy = Some("light".to_string());
+        cfg.group_limit_policies
+            .insert("dev".to_string(), "standard".to_string());
+
+        let base_team =
+            |id: &str, group: Option<&str>, policy: Option<&str>, rl: Option<TeamRateLimit>| Team {
+                id: id.to_string(),
+                api_key: "sk-x".to_string(),
+                group: group.map(str::to_string),
+                enabled: Some(true),
+                policy: TeamPolicy {
+                    allowed_routers: vec![],
+                    allowed_models: None,
+                    limit_policy: policy.map(str::to_string),
+                    rate_limit: rl,
+                },
+            };
+
+        let eff = cfg.resolve_effective_limit(&base_team("u1", Some("ops"), None, None));
+        assert_eq!(eff.source, "default_policy");
+        assert_eq!(eff.policy_name.as_deref(), Some("light"));
+        assert_eq!(eff.rpm, Some(15));
+        assert_eq!(eff.rpd, Some(300));
+        assert_eq!(eff.mode, LimitPolicyMode::Enforce);
+
+        let eff = cfg.resolve_effective_limit(&base_team("u2", Some("dev"), None, None));
+        assert_eq!(eff.source, "group_policy");
+        assert_eq!(eff.policy_name.as_deref(), Some("standard"));
+        assert_eq!(eff.rpm, Some(30));
+
+        let eff = cfg.resolve_effective_limit(&base_team("u3", Some("dev"), Some("heavy"), None));
+        assert_eq!(eff.source, "user_policy");
+        assert_eq!(eff.policy_name.as_deref(), Some("heavy"));
+        assert_eq!(eff.rpm, Some(80));
+
+        let eff = cfg.resolve_effective_limit(&base_team(
+            "u4",
+            Some("dev"),
+            Some("standard"),
+            Some(TeamRateLimit {
+                rpm: Some(50),
+                rpd: Some(2500),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(eff.source, "custom_override");
+        assert_eq!(eff.policy_name.as_deref(), Some("standard"));
+        assert_eq!(eff.rpm, Some(50));
+        assert_eq!(eff.tpm, Some(1_000_000));
+        assert_eq!(eff.rpd, Some(2500));
+        assert_eq!(eff.tpd, Some(30_000_000));
+
+        cfg.default_limit_policy = None;
+        let eff = cfg.resolve_effective_limit(&base_team(
+            "u5",
+            None,
+            None,
+            Some(TeamRateLimit {
+                rpm: Some(12),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(eff.source, "custom");
+        assert_eq!(eff.policy_name, None);
+        assert_eq!(eff.rpm, Some(12));
+
+        let eff = cfg.resolve_effective_limit(&base_team("u6", None, None, None));
+        assert_eq!(eff.source, "none");
+        assert!(!eff.has_any_limit());
     }
 }

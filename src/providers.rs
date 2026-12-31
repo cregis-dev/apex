@@ -243,7 +243,10 @@ pub fn prepare_gemini_native_request(
 
 pub fn should_forward_response_header(name: &HeaderName) -> bool {
     let lower = name.as_str().to_ascii_lowercase();
-    !matches!(lower.as_str(), "transfer-encoding" | "content-length")
+    !matches!(
+        lower.as_str(),
+        "transfer-encoding" | "content-length" | "set-cookie"
+    )
 }
 
 pub fn error_response(status: StatusCode, message: &str) -> Response<Body> {
@@ -356,9 +359,31 @@ fn should_forward_header(name: &HeaderName) -> bool {
     let lower = name.as_str().to_ascii_lowercase();
     !matches!(
         lower.as_str(),
-        "host" | "content-length" | "x-api-key" | "authorization" | "accept-encoding"
+        "host"
+            | "content-length"
+            | "x-api-key"
+            | "authorization"
+            | "accept-encoding"
+            | "cookie"
+            | "proxy-authorization"
+            | "x-goog-api-key"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "forwarded"
+            | "x-real-ip"
+            | "cf-connecting-ip"
+            | "cf-ray"
+            | "cf-visitor"
+            | "cf-ipcountry"
+            | "cdn-loop"
     ) && !lower.starts_with("anthropic-")
         && !lower.starts_with("x-stainless-")
+        && !lower.starts_with("x-forwarded-")
 }
 
 pub fn gemini_native_base_url(base_url: &str) -> String {
@@ -2439,5 +2464,89 @@ mod tests {
         assert!(prepared.headers.get("authorization").is_none());
         // Path should not be remapped to chat/completions
         assert!(prepared.url.as_str().contains("/v1/messages"));
+    }
+
+    #[test]
+    fn build_headers_strips_sensitive_and_proxy_headers() {
+        let mut inbound = HeaderMap::new();
+        for (k, v) in [
+            ("cookie", "apex_cp_session=secret"),
+            ("proxy-authorization", "Basic abc"),
+            ("x-goog-api-key", "AIzaSecret"),
+            ("x-forwarded-for", "203.0.113.1"),
+            ("x-forwarded-proto", "https"),
+            ("x-real-ip", "203.0.113.1"),
+            ("cf-connecting-ip", "203.0.113.1"),
+            ("cf-ray", "abc-SGP"),
+            ("cf-visitor", "{\"scheme\":\"https\"}"),
+            ("cf-ipcountry", "SG"),
+            ("cdn-loop", "cloudflare"),
+            ("forwarded", "for=203.0.113.1"),
+            ("connection", "keep-alive"),
+            ("upgrade", "h2c"),
+            ("content-type", "application/json"),
+            ("accept", "text/event-stream"),
+            ("user-agent", "my-client/1.0"),
+        ] {
+            inbound.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+
+        let mut extra = HashMap::new();
+        extra.insert("x-custom-upstream".to_string(), "allowed".to_string());
+        let channel = Channel {
+            name: "c".to_string(),
+            provider_type: ProviderType::Openai,
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key: "sk-upstream".to_string(),
+            anthropic_base_url: None,
+            headers: Some(extra),
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+
+        let out = build_headers(&inbound, &channel);
+        for blocked in [
+            "cookie",
+            "proxy-authorization",
+            "x-goog-api-key",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "cf-ray",
+            "cf-visitor",
+            "cf-ipcountry",
+            "cdn-loop",
+            "forwarded",
+            "connection",
+            "upgrade",
+        ] {
+            assert!(
+                out.get(blocked).is_none(),
+                "header '{blocked}' must be stripped"
+            );
+        }
+        assert_eq!(out.get("content-type").unwrap(), "application/json");
+        assert_eq!(out.get("accept").unwrap(), "text/event-stream");
+        assert_eq!(out.get("user-agent").unwrap(), "my-client/1.0");
+        assert_eq!(out.get("x-custom-upstream").unwrap(), "allowed");
+    }
+
+    #[test]
+    fn should_forward_response_header_strips_set_cookie() {
+        assert!(!should_forward_response_header(&HeaderName::from_static(
+            "set-cookie"
+        )));
+        assert!(!should_forward_response_header(&HeaderName::from_static(
+            "transfer-encoding"
+        )));
+        assert!(!should_forward_response_header(&HeaderName::from_static(
+            "content-length"
+        )));
+        assert!(should_forward_response_header(&HeaderName::from_static(
+            "content-type"
+        )));
     }
 }

@@ -1,5 +1,38 @@
 use axum::http::HeaderMap;
 
+/// Constant-time byte comparison for API keys to avoid timing side channels.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Format a request URI for structured logging with sensitive query parameters
+/// redacted so API keys passed via query strings never land in logs.
+pub fn redact_uri_query(uri: &axum::http::Uri) -> String {
+    let Some(query) = uri.query() else {
+        return uri.path().to_string();
+    };
+    let redacted = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _))
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "api_key" | "auth_token" | "token" | "key" | "access_token"
+                ) =>
+            {
+                format!("{k}=[REDACTED]")
+            }
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{redacted}", uri.path())
+}
+
 /// Produce a compact, display-friendly masked form of a secret.
 ///
 /// The output keeps the leading 3 and trailing 4 characters so an operator can
@@ -390,5 +423,27 @@ mod tests {
             );
         }
         assert!(validate_upstream_url("https://api.openai.com/v1", true).is_ok());
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn test_redact_uri_query() {
+        let plain: axum::http::Uri = "/v1/models".parse().unwrap();
+        assert_eq!(redact_uri_query(&plain), "/v1/models");
+
+        let mixed: axum::http::Uri =
+            "/metrics?api_key=sk-secret&range=1h&Auth_Token=tok123&token=t&KEY=k&access_token=a&alt=sse"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            redact_uri_query(&mixed),
+            "/metrics?api_key=[REDACTED]&range=1h&Auth_Token=[REDACTED]&token=[REDACTED]&KEY=[REDACTED]&access_token=[REDACTED]&alt=sse"
+        );
     }
 }

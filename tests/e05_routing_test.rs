@@ -24,6 +24,7 @@ async fn test_rule_based_routing_priority() {
         policy: apex::config::TeamPolicy {
             allowed_routers: vec!["main_router".to_string()],
             allowed_models: None, // Allow all models
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,

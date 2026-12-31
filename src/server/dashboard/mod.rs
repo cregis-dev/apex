@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{Response, StatusCode};
 use chrono::{Duration as ChronoDuration, Local, NaiveDateTime};
 
@@ -22,11 +22,12 @@ use crate::database::{UsageRecord as DashboardUsageRecord, UsageRecordPage, Usag
 use super::AppState;
 
 use behavior::{BEHAVIOR_BASELINE_DAYS, build_behavior_section};
-use cost::build_cost_section;
+use cost::{build_cost_section_with_prev_cost, previous_actual_cost_from_totals};
 use sections::*;
 
 #[derive(Debug, Clone)]
 enum DashboardBucket {
+    FiveMinutes,
     Hour,
     Day,
 }
@@ -49,6 +50,7 @@ struct DashboardRecordCursor {
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct DashboardFilterOptions {
+    groups: Vec<String>,
     teams: Vec<String>,
     models: Vec<String>,
     routers: Vec<String>,
@@ -70,7 +72,16 @@ struct DashboardOverview {
     total_tokens: i64,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    cache_hit_rate: f64,
     avg_latency_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_latency_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_tps: Option<f64>,
     success_rate: f64,
     delta: DashboardOverviewDelta,
 }
@@ -80,11 +91,18 @@ struct DashboardTrendPoint {
     bucket: String,
     label: String,
     requests: i64,
+    error_count: i64,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
     total_tokens: i64,
     error_rate: f64,
     avg_latency_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_tps: Option<f64>,
     success_rate: f64,
 }
 
@@ -127,6 +145,62 @@ struct DashboardChannelLatencyItem {
 struct DashboardSystemReliabilitySection {
     error_rate_trend: Vec<DashboardTrendPoint>,
     channel_latency: Vec<DashboardChannelLatencyItem>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DashboardPerformanceItem {
+    channel: String,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_model: Option<String>,
+    requests: i64,
+    errors: i64,
+    error_rate: f64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    cache_hit_rate: f64,
+    latency_p50_ms: f64,
+    latency_p95_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_p95_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_p95_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_tps: Option<f64>,
+    stream_output_tokens: i64,
+    stream_decode_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+    sample_record_id: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DashboardErrorCodeCount {
+    status_code: i64,
+    count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DashboardErrorCauseItem {
+    status_code: i64,
+    channel: String,
+    model: String,
+    reason: String,
+    count: i64,
+    sample_record_id: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DashboardErrorBreakdownSection {
+    total_errors: i64,
+    by_status_code: Vec<DashboardErrorCodeCount>,
+    top_causes: Vec<DashboardErrorCauseItem>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -191,6 +265,10 @@ struct DashboardCostSection {
     delta_actual_cost: f64,
     /// 1 - actual/reference (how much cheaper than list PAYG). 0 if no reference.
     effective_discount: f64,
+    /// Estimated savings from prompt cache hits under PAYG rules.
+    cache_saved_estimate: f64,
+    /// Window duration in seconds (used for 30d run-rate projection).
+    window_secs: f64,
     by_member: Vec<DashboardCostMemberItem>,
     by_model: Vec<DashboardCostModelItem>,
     subscriptions: Vec<DashboardSubscriptionItem>,
@@ -315,6 +393,8 @@ struct DashboardAnalyticsResponse {
     system_reliability: DashboardSystemReliabilitySection,
     model_router: DashboardModelRouterSection,
     client_usage: Vec<DashboardShareItem>,
+    performance: Vec<DashboardPerformanceItem>,
+    errors: DashboardErrorBreakdownSection,
     /// Cost breakdown. Present only when `pricing` is configured; omitted otherwise
     /// so the dashboard can hide cost views rather than show a misleading $0.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -342,64 +422,47 @@ struct TrendAccumulator {
     requests: i64,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
     error_count: i64,
     latency_sum: f64,
     latency_count: i64,
+    ttft_values: Vec<f64>,
+    stream_output_tokens: i64,
+    stream_decode_ms: f64,
+}
+
+fn resolve_group_options(teams: &[crate::config::Team]) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for t in teams {
+        if let Some(g) = t.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            set.insert(g.to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn apply_group_filter(
+    query: &mut UsageRecordQuery,
+    params: &HashMap<String, String>,
+    teams: &[crate::config::Team],
+) {
+    if let Some(group) = normalize_query_filter(params, "group") {
+        let ids: Vec<String> = teams
+            .iter()
+            .filter(|t| t.group.as_deref().map(str::trim) == Some(group.as_str()))
+            .map(|t| t.id.clone())
+            .collect();
+        query.team_ids = Some(ids);
+    }
 }
 
 pub(super) async fn dashboard_analytics_api_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response<Body> {
-    let window = dashboard_window(params.get("range").map(String::as_str));
-    let query = build_dashboard_usage_query(&params, window.current_start, window.current_end);
-    let previous_query =
-        build_dashboard_usage_query(&params, window.previous_start, window.previous_end);
-    let options_query = UsageRecordQuery {
-        start_time: Some(format_dashboard_timestamp(window.current_start)),
-        end_time: Some(format_dashboard_timestamp(window.current_end)),
-        ..UsageRecordQuery::default()
-    };
-
-    let current_records = match state.database.get_usage_records_for_analytics(&query) {
-        Ok(records) => records,
-        Err(err) => {
-            return Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(err.to_string()))
-                .unwrap();
-        }
-    };
-    // Period-over-period deltas only need aggregates of the previous window, and
-    // the filter dropdowns only need its distinct values — compute both in SQL
-    // instead of loading every row of those windows into memory.
-    let previous = match state.database.get_usage_aggregate(&previous_query) {
-        Ok(aggregate) => aggregate,
-        Err(err) => {
-            return Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(err.to_string()))
-                .unwrap();
-        }
-    };
-    let filter_options = match state.database.get_filter_options(&options_query) {
-        Ok(options) => DashboardFilterOptions {
-            teams: options.teams,
-            models: options.models,
-            routers: options.routers,
-            channels: options.channels,
-            clients: options.clients,
-        },
-        Err(err) => {
-            return Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(err.to_string()))
-                .unwrap();
-        }
-    };
-
-    // Cost section only when pricing is configured. Snapshot the config bits we
-    // need (cheap Arc clones) so we don't hold the RwLock across the DB read.
+    // Snapshot the config bits we need (cheap Arc clones) so we don't hold the
+    // RwLock across the DB reads inside spawn_blocking.
     let (pricing_opt, profiling_opt, channels_arc, teams_arc) = {
         let config = state.config.read().unwrap();
         (
@@ -409,125 +472,204 @@ pub(super) async fn dashboard_analytics_api_handler(
             config.teams.clone(),
         )
     };
-    // Any entity filter active? (range only defines the window, not a filter.)
-    let filtered = ["team_id", "router", "channel", "model", "client", "status"]
-        .iter()
-        .any(|k| {
-            params
-                .get(*k)
-                .map(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("all"))
-                .unwrap_or(false)
-        });
-    let window_secs = (window.current_end - window.current_start).num_seconds() as f64;
-    let cost = pricing_opt.as_ref().map(|pricing| {
-        // Deltas need the previous window's rows (priced per model), which the
-        // aggregate above can't give — fetch them only when cost is enabled.
-        let previous_records = state
-            .database
-            .get_usage_records_for_analytics(&previous_query)
-            .unwrap_or_default();
-        build_cost_section(
-            &current_records,
-            &previous_records,
-            pricing,
-            &channels_arc,
-            &teams_arc,
-            window_secs,
-            filtered,
-        )
-    });
-    // Behavior profiling / abuse detection — read-time, only when enabled. Reads
-    // the member's rolling rollup baseline (the 7d before the window) to z-score
-    // rate/spend; window rule signals need no baseline.
-    let behavior = profiling_opt.filter(|p| p.enabled).map(|p| {
-        let baseline_start = window.current_start - ChronoDuration::days(BEHAVIOR_BASELINE_DAYS);
-        // Floor both bounds to the hour so the half-open range actually excludes
-        // the window's own start-hour bucket. `get_rollup_between` is `start <=
-        // bucket < end`, but rollup bucket_start is hour-floored ("14:00:00"),
-        // so an un-floored end ("14:37:12") would still admit the 14:00 bucket —
-        // which aggregates the window's own in-hour traffic and pollutes its
-        // baseline. Flooring `end` to "14:00:00" drops that bucket.
-        let hour_floor = |t: NaiveDateTime| t.format("%Y-%m-%d %H:00:00").to_string();
-        let baseline = state
-            .database
-            .get_rollup_between(
-                &hour_floor(baseline_start),
-                &hour_floor(window.current_start),
-            )
-            .unwrap_or_default();
-        build_behavior_section(
-            &current_records,
-            &baseline,
-            &p.thresholds,
-            &teams_arc,
-            pricing_opt.as_ref(),
-            &channels_arc,
-            &window,
-        )
-    });
+    let db = state.database.clone();
 
-    let trend = build_trend_section(&current_records, &window);
-    let response = DashboardAnalyticsResponse {
-        generated_at: format_dashboard_timestamp(Local::now().naive_local()),
-        range: window.range,
-        filter_options,
-        overview: build_overview(&current_records, &previous),
-        topology: build_topology_section(&current_records),
-        team_usage: build_team_usage_section(&current_records),
-        system_reliability: build_system_reliability_section(&current_records, &trend),
-        model_router: build_model_router_section(&current_records),
-        client_usage: build_client_usage_section(&current_records),
-        cost,
-        behavior,
-        records_meta: DashboardRecordsMeta {
-            total: current_records.len(),
-            latest_cursor: latest_cursor(&current_records),
-        },
-        trend,
-    };
+    let result =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<DashboardAnalyticsResponse> {
+            let window = dashboard_window(params.get("range").map(String::as_str));
+            let mut query =
+                build_dashboard_usage_query(&params, window.current_start, window.current_end);
+            let mut previous_query =
+                build_dashboard_usage_query(&params, window.previous_start, window.previous_end);
+            apply_group_filter(&mut query, &params, &teams_arc);
+            apply_group_filter(&mut previous_query, &params, &teams_arc);
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::to_string(&response).unwrap_or_default(),
-        ))
-        .unwrap()
+            let options_query = UsageRecordQuery {
+                start_time: Some(format_dashboard_timestamp(window.current_start)),
+                end_time: Some(format_dashboard_timestamp(window.current_end)),
+                ..UsageRecordQuery::default()
+            };
+
+            let current_records = db.get_usage_records_for_analytics(&query)?;
+            let previous = db.get_usage_aggregate(&previous_query)?;
+            let options = db.get_filter_options(&options_query)?;
+            let filter_options = DashboardFilterOptions {
+                groups: resolve_group_options(&teams_arc),
+                teams: options.teams,
+                models: options.models,
+                routers: options.routers,
+                channels: options.channels,
+                clients: options.clients,
+            };
+
+            let filtered = [
+                "group",
+                "team_id",
+                "router",
+                "channel",
+                "model",
+                "client",
+                "status",
+                "session_key",
+            ]
+            .iter()
+            .any(|k| {
+                params
+                    .get(*k)
+                    .map(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("all"))
+                    .unwrap_or(false)
+            });
+            let window_secs = (window.current_end - window.current_start).num_seconds() as f64;
+            let cost = pricing_opt.as_ref().map(|pricing| {
+                let prev_totals = db
+                    .get_channel_model_token_totals(&previous_query)
+                    .unwrap_or_default();
+                let prev_actual = previous_actual_cost_from_totals(
+                    &prev_totals,
+                    pricing,
+                    &channels_arc,
+                    window_secs,
+                    filtered,
+                );
+                build_cost_section_with_prev_cost(
+                    &current_records,
+                    prev_actual,
+                    pricing,
+                    &channels_arc,
+                    &teams_arc,
+                    window_secs,
+                    filtered,
+                )
+            });
+            let behavior = profiling_opt.filter(|p| p.enabled).map(|p| {
+                let baseline_start =
+                    window.current_start - ChronoDuration::days(BEHAVIOR_BASELINE_DAYS);
+                let hour_floor = |t: NaiveDateTime| t.format("%Y-%m-%d %H:00:00").to_string();
+                let baseline = db
+                    .get_rollup_between(
+                        &hour_floor(baseline_start),
+                        &hour_floor(window.current_start),
+                    )
+                    .unwrap_or_default();
+                build_behavior_section(
+                    &current_records,
+                    &baseline,
+                    &p.thresholds,
+                    &teams_arc,
+                    pricing_opt.as_ref(),
+                    &channels_arc,
+                    &window,
+                )
+            });
+
+            let trend = build_trend_section(&current_records, &window);
+            let performance = build_performance_section(
+                &current_records,
+                pricing_opt.as_ref(),
+                &channels_arc,
+                window_secs,
+                filtered,
+            );
+            let errors = build_error_breakdown_section(&current_records);
+
+            Ok(DashboardAnalyticsResponse {
+                generated_at: format_dashboard_timestamp(Local::now().naive_local()),
+                range: window.range,
+                filter_options,
+                overview: build_overview(&current_records, &previous),
+                topology: build_topology_section(&current_records),
+                team_usage: build_team_usage_section(&current_records),
+                system_reliability: build_system_reliability_section(&current_records, &trend),
+                model_router: build_model_router_section(&current_records),
+                client_usage: build_client_usage_section(&current_records),
+                performance,
+                errors,
+                cost,
+                behavior,
+                records_meta: DashboardRecordsMeta {
+                    total: current_records.len(),
+                    latest_cursor: latest_cursor(&current_records),
+                },
+                trend,
+            })
+        })
+        .await;
+
+    match result {
+        Ok(Ok(response)) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_string(&response).unwrap_or_default(),
+            ))
+            .unwrap(),
+        Ok(Err(err)) => {
+            tracing::error!("Dashboard analytics error: {err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
+        Err(join_err) => {
+            tracing::error!("Dashboard analytics task error: {join_err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
+    }
 }
 
 pub(super) async fn dashboard_records_api_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response<Body> {
-    let window = dashboard_window(params.get("range").map(String::as_str));
-    let query = build_dashboard_usage_query(&params, window.current_start, window.current_end);
-    let limit = params
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(20)
-        .min(100);
-    let offset = params
-        .get("offset")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let since_timestamp = params.get("since_timestamp").map(String::as_str);
-    let since_id = params
-        .get("since_id")
-        .and_then(|value| value.parse::<i64>().ok());
+    let teams_arc = state.config.read().unwrap().teams.clone();
+    let db = state.database.clone();
 
-    match state.database.get_usage_records_page(
-        &query,
-        limit as i64,
-        offset as i64,
-        since_timestamp,
-        since_id,
-    ) {
-        Ok(UsageRecordPage {
-            records,
-            total,
-            new_records,
-            latest_cursor,
-        }) => {
+    let result = tokio::task::spawn_blocking(move || {
+        let window = dashboard_window(params.get("range").map(String::as_str));
+        let mut query =
+            build_dashboard_usage_query(&params, window.current_start, window.current_end);
+        apply_group_filter(&mut query, &params, &teams_arc);
+        let limit = params
+            .get("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(20)
+            .min(100);
+        let offset = params
+            .get("offset")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let since_timestamp = params.get("since_timestamp").map(String::as_str);
+        let since_id = params
+            .get("since_id")
+            .and_then(|value| value.parse::<i64>().ok());
+
+        db.get_usage_records_page(
+            &query,
+            limit as i64,
+            offset as i64,
+            since_timestamp,
+            since_id,
+        )
+        .map(|page| (page, limit, offset))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((
+            UsageRecordPage {
+                records,
+                total,
+                new_records,
+                latest_cursor,
+            },
+            limit,
+            offset,
+        ))) => {
             let payload = DashboardRecordsResponse {
                 data: records,
                 total: total as usize,
@@ -546,9 +688,60 @@ pub(super) async fn dashboard_records_api_handler(
                 ))
                 .unwrap()
         }
-        Err(err) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from(err.to_string()))
+        Ok(Err(err)) => {
+            tracing::error!("Dashboard records error: {err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
+        Err(join_err) => {
+            tracing::error!("Dashboard records task error: {join_err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
+    }
+}
+
+pub(super) async fn dashboard_record_detail_api_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response<Body> {
+    let db = state.database.clone();
+    let result = tokio::task::spawn_blocking(move || db.get_usage_record_by_id(id)).await;
+
+    match result {
+        Ok(Ok(Some(record))) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_string(&record).unwrap_or_default(),
+            ))
             .unwrap(),
+        Ok(Ok(None)) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"error":"record not found"}"#))
+            .unwrap(),
+        Ok(Err(err)) => {
+            tracing::error!("Dashboard record detail error: {err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
+        Err(join_err) => {
+            tracing::error!("Dashboard record detail task error: {join_err}");
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"error":"internal server error"}"#))
+                .unwrap()
+        }
     }
 }

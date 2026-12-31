@@ -58,6 +58,9 @@ pub fn base_config() -> Config {
         retention: Default::default(),
         pricing: None,
         profiling: None,
+        limit_policies: vec![],
+        group_limit_policies: Default::default(),
+        default_limit_policy: None,
     }
 }
 

@@ -1,5 +1,6 @@
-use crate::database::Database;
+use crate::database::{Database, UsageTelemetry};
 use crate::metrics::MetricsState;
+use crate::middleware::ratelimit::{QuotaReservation, TeamRateLimiter};
 use crate::providers::RouteKind;
 use anyhow::Result;
 use axum::body::{Body, Bytes};
@@ -11,6 +12,15 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
+
+/// Optional per-request timing/attempt context captured on the gateway hot path.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryContext {
+    pub request_start: Option<Instant>,
+    pub upstream_model: Option<String>,
+    pub attempt_count: u32,
+}
 
 pub struct UsageLogger {
     db: Arc<Database>,
@@ -21,6 +31,7 @@ impl UsageLogger {
         Self { db }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn log(
         &self,
@@ -40,7 +51,47 @@ impl UsageLogger {
         req_hash: Option<&str>,
         session_key: Option<&str>,
     ) {
-        self.db.log_usage(
+        self.log_with_telemetry(
+            request_id,
+            team_id,
+            router,
+            matched_rule,
+            channel,
+            model,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            fallback_triggered,
+            client_info,
+            cache_read_tokens,
+            cache_write_tokens,
+            req_hash,
+            session_key,
+            &UsageTelemetry::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_with_telemetry(
+        &self,
+        request_id: Option<&str>,
+        team_id: &str,
+        router: &str,
+        matched_rule: Option<&str>,
+        channel: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        latency_ms: Option<f64>,
+        fallback_triggered: bool,
+        client_info: &crate::utils::ClientInfo,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        req_hash: Option<&str>,
+        session_key: Option<&str>,
+        telemetry: &UsageTelemetry,
+    ) {
+        self.db.log_usage_with_telemetry(
             request_id,
             team_id,
             router,
@@ -66,11 +117,12 @@ impl UsageLogger {
             cache_write_tokens as i64,
             req_hash,
             session_key,
+            telemetry,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn log_failure(
+    pub fn log_failure_with_telemetry(
         &self,
         request_id: Option<&str>,
         team_id: &str,
@@ -86,8 +138,9 @@ impl UsageLogger {
         provider_error_body: Option<&str>,
         client_info: &crate::utils::ClientInfo,
         session_key: Option<&str>,
+        telemetry: &UsageTelemetry,
     ) {
-        self.db.log_usage(
+        self.db.log_usage_with_telemetry(
             request_id,
             team_id,
             router,
@@ -115,6 +168,7 @@ impl UsageLogger {
             // signal that consumes it lands with the detection layer.
             None,
             session_key,
+            telemetry,
         );
     }
 
@@ -146,6 +200,19 @@ struct UsageTrackerState {
     /// when the body carries no conversation array.
     session_key: Option<String>,
     accumulated_data: Vec<u8>,
+    flushed: bool,
+    team_rate_limiter: Option<Arc<TeamRateLimiter>>,
+    quota_reservation: Option<Arc<QuotaReservation>>,
+    tpm_limit: Option<u32>,
+    estimated_tokens: u32,
+    is_stream: bool,
+    request_start: Option<Instant>,
+    first_token_ms: Option<f64>,
+    first_sse_event_ms: Option<f64>,
+    upstream_model: Option<String>,
+    protocol: Option<String>,
+    endpoint: Option<String>,
+    attempt_count: i64,
 }
 
 impl UsageTrackerState {
@@ -181,6 +248,40 @@ impl UsageTrackerState {
             req_hash: None,
             session_key: None,
             accumulated_data: Vec::new(),
+            flushed: false,
+            team_rate_limiter: None,
+            quota_reservation: None,
+            tpm_limit: None,
+            estimated_tokens: 0,
+            is_stream: false,
+            request_start: None,
+            first_token_ms: None,
+            first_sse_event_ms: None,
+            upstream_model: None,
+            protocol: None,
+            endpoint: None,
+            attempt_count: 1,
+        }
+    }
+
+    fn build_telemetry(&self) -> UsageTelemetry {
+        let total_latency_ms = self
+            .request_start
+            .map(|start| start.elapsed().as_millis() as f64)
+            .or(self.latency_ms);
+        let ttft_ms = if self.is_stream {
+            self.first_token_ms.or(self.first_sse_event_ms)
+        } else {
+            None
+        };
+        UsageTelemetry {
+            is_stream: self.is_stream,
+            ttft_ms,
+            total_latency_ms,
+            upstream_model: self.upstream_model.clone(),
+            protocol: self.protocol.clone(),
+            endpoint: self.endpoint.clone(),
+            attempt_count: self.attempt_count.max(1),
         }
     }
 
@@ -223,7 +324,16 @@ impl UsageTrackerState {
         if data.trim() == "[DONE]" {
             return;
         }
-        if let Ok(json) = serde_json::from_str::<Value>(data) {
+        if let Ok(json) = serde_json::from_slice::<Value>(data.as_bytes()) {
+            if let Some(start) = self.request_start {
+                let is_ping = json.get("type").and_then(|v| v.as_str()) == Some("ping");
+                if !is_ping && self.first_sse_event_ms.is_none() {
+                    self.first_sse_event_ms = Some(start.elapsed().as_millis() as f64);
+                }
+                if self.first_token_ms.is_none() && is_meaningful_stream_content(&json) {
+                    self.first_token_ms = Some(start.elapsed().as_millis() as f64);
+                }
+            }
             self.extract_usage(&json);
         }
     }
@@ -331,7 +441,12 @@ impl UsageTrackerState {
         }
     }
 
-    fn flush(&self) {
+    fn flush(&mut self) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+
         if self.input_tokens > 0 || self.output_tokens > 0 {
             let model_lower = self.model.to_lowercase();
             self.metrics
@@ -344,7 +459,21 @@ impl UsageTrackerState {
                 .inc_by(self.output_tokens);
         }
 
-        self.logger.log(
+        let actual_tokens = self.input_tokens.saturating_add(self.output_tokens);
+        if let Some(reservation) = &self.quota_reservation {
+            reservation.reconcile(actual_tokens);
+        } else if let Some(limiter) = &self.team_rate_limiter {
+            limiter.reconcile_usage(
+                &self.team_id,
+                self.tpm_limit,
+                self.estimated_tokens,
+                actual_tokens,
+                true,
+            );
+        }
+
+        let telemetry = self.build_telemetry();
+        self.logger.log_with_telemetry(
             self.request_id.as_deref(),
             &self.team_id,
             &self.router,
@@ -360,17 +489,35 @@ impl UsageTrackerState {
             self.cache_write_tokens,
             self.req_hash.as_deref(),
             self.session_key.as_deref(),
+            &telemetry,
         );
     }
 
-    fn flush_failure(&self, route: RouteKind, provider_error_body: &str) {
+    fn flush_failure(&mut self, route: RouteKind, provider_error_body: &str) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+
+        if let Some(reservation) = &self.quota_reservation {
+            reservation.refund();
+        } else if let Some(limiter) = &self.team_rate_limiter {
+            limiter.refund_failed_request(
+                &self.team_id,
+                self.tpm_limit,
+                self.estimated_tokens,
+                true,
+            );
+        }
+
         self.metrics
             .error_total
             .with_label_values(&[route_label(route), &self.router])
             .inc();
         self.logger
             .log_gateway_error(route_label(route), &self.router);
-        self.logger.log_failure(
+        let telemetry = self.build_telemetry();
+        self.logger.log_failure_with_telemetry(
             self.request_id.as_deref(),
             &self.team_id,
             &self.router,
@@ -385,6 +532,7 @@ impl UsageTrackerState {
             Some(provider_error_body),
             &self.client_info,
             self.session_key.as_deref(),
+            &telemetry,
         );
     }
 }
@@ -417,7 +565,7 @@ where
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(Some(Err(err))) => {
-                if let Ok(state) = self.state.lock() {
+                if let Ok(mut state) = self.state.lock() {
                     state.flush_failure(self.route, &err.to_string());
                 }
                 self.failed = true;
@@ -425,12 +573,24 @@ where
             }
             Poll::Ready(None) => {
                 // Stream finished
-                if let Ok(state) = self.state.lock() {
+                if let Ok(mut state) = self.state.lock() {
                     state.flush();
                 }
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for UsageStream<S> {
+    fn drop(&mut self) {
+        if !self.failed
+            && let Ok(mut state) = self.state.lock()
+        {
+            // Client disconnected mid-stream before Poll::Ready(None); flush
+            // accumulated tokens and settle rate-limit reservation once.
+            state.flush();
         }
     }
 }
@@ -470,6 +630,76 @@ fn is_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
         current = err.source();
     }
     false
+}
+
+fn is_meaningful_stream_content(json: &Value) -> bool {
+    // OpenAI streaming chunk
+    if let Some(delta) = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("delta"))
+    {
+        if delta
+            .get("content")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+        if delta
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+        if delta
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return true;
+        }
+    }
+
+    // Anthropic & OpenAI Responses API streaming events
+    if let Some(event_type) = json.get("type").and_then(|v| v.as_str()) {
+        if event_type == "content_block_delta" {
+            return true;
+        }
+        if event_type == "content_block_start"
+            && json
+                .get("content_block")
+                .and_then(|b| b.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("tool_use")
+        {
+            return true;
+        }
+        if matches!(
+            event_type,
+            "response.output_text.delta"
+                | "response.audio_transcript.delta"
+                | "response.function_call_arguments.delta"
+                | "response.refusal.delta"
+        ) && json
+            .get("delta")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| !s.is_empty())
+        {
+            return true;
+        }
+    }
+
+    // Gemini native streaming chunk
+    json.get("candidates")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|cand| cand.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 fn route_label(route: RouteKind) -> &'static str {
@@ -562,12 +792,32 @@ pub struct Attribution {
     pub matched_rule: Option<String>,
     pub model: String,
     pub route_label: &'static str,
+    pub endpoint: Option<String>,
     pub client_info: crate::utils::ClientInfo,
     pub session_key: Option<String>,
     pub req_hash: Option<String>,
+    pub team_rate_limiter: Option<Arc<TeamRateLimiter>>,
+    pub quota_reservation: Option<Arc<QuotaReservation>>,
+    pub tpm_limit: Option<u32>,
+    pub estimated_tokens: u32,
 }
 
 impl Attribution {
+    /// Refund any pre-reserved TPM tokens (used when a request fails before
+    /// upstream reports usage).
+    pub fn refund_reserved_tokens(&self) {
+        if let Some(reservation) = &self.quota_reservation {
+            reservation.refund();
+        } else if let Some(limiter) = &self.team_rate_limiter {
+            limiter.refund_failed_request(
+                &self.team_id,
+                self.tpm_limit,
+                self.estimated_tokens,
+                true,
+            );
+        }
+    }
+
     /// Record a request that failed, without deciding how to answer the client.
     #[allow(clippy::too_many_arguments)]
     pub fn log_failure(
@@ -581,7 +831,45 @@ impl Attribution {
         provider_trace_id: Option<&str>,
         provider_error_body: Option<&str>,
     ) {
-        logger.log_failure(
+        let telemetry = UsageTelemetry {
+            total_latency_ms: latency_ms,
+            protocol: Some(self.route_label.to_string()),
+            endpoint: self.endpoint.clone(),
+            ..UsageTelemetry::default()
+        };
+        self.log_failure_with_telemetry(
+            logger,
+            channel,
+            latency_ms,
+            fallback_triggered,
+            status,
+            message,
+            provider_trace_id,
+            provider_error_body,
+            &telemetry,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_failure_with_telemetry(
+        &self,
+        logger: &UsageLogger,
+        channel: &str,
+        latency_ms: Option<f64>,
+        fallback_triggered: bool,
+        status: StatusCode,
+        message: &str,
+        provider_trace_id: Option<&str>,
+        provider_error_body: Option<&str>,
+        telemetry: &UsageTelemetry,
+    ) {
+        // When a Drop-guarded QuotaReservation is attached, defer refunding until
+        // the request actually exits so per-attempt failures during retry/fallback
+        // do not double-refund or corrupt a subsequent successful attempt.
+        if self.quota_reservation.is_none() {
+            self.refund_reserved_tokens();
+        }
+        logger.log_failure_with_telemetry(
             self.request_id.as_deref(),
             &self.team_id,
             &self.router_name,
@@ -596,10 +884,12 @@ impl Attribution {
             provider_error_body,
             &self.client_info,
             self.session_key.as_deref(),
+            telemetry,
         );
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn wrap_response(
     response: Response<Body>,
@@ -611,6 +901,32 @@ pub async fn wrap_response(
     latency_ms: Option<f64>,
     fallback_triggered: bool,
 ) -> Response<Body> {
+    wrap_response_with_telemetry(
+        response,
+        route,
+        attribution,
+        channel,
+        logger,
+        metrics,
+        latency_ms,
+        fallback_triggered,
+        TelemetryContext::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn wrap_response_with_telemetry(
+    response: Response<Body>,
+    route: RouteKind,
+    attribution: &Attribution,
+    channel: String,
+    logger: Arc<UsageLogger>,
+    metrics: Arc<MetricsState>,
+    latency_ms: Option<f64>,
+    fallback_triggered: bool,
+    telemetry: TelemetryContext,
+) -> Response<Body> {
     let request_id = attribution.request_id.clone();
     let team_id = attribution.team_id.clone();
     let router = attribution.router_name.clone();
@@ -619,6 +935,9 @@ pub async fn wrap_response(
     let client_info = attribution.client_info.clone();
     let request_hash = attribution.req_hash.clone();
     let session_key = attribution.session_key.clone();
+    let protocol = Some(route_label(route).to_string());
+    let endpoint = attribution.endpoint.clone();
+    let attempt_count = telemetry.attempt_count.max(1) as i64;
     let is_sse = response
         .headers()
         .get("content-type")
@@ -644,6 +963,16 @@ pub async fn wrap_response(
         tracker.client_info = client_info;
         tracker.req_hash = request_hash;
         tracker.session_key = session_key;
+        tracker.team_rate_limiter = attribution.team_rate_limiter.clone();
+        tracker.quota_reservation = attribution.quota_reservation.clone();
+        tracker.tpm_limit = attribution.tpm_limit;
+        tracker.estimated_tokens = attribution.estimated_tokens;
+        tracker.is_stream = true;
+        tracker.request_start = telemetry.request_start;
+        tracker.upstream_model = telemetry.upstream_model;
+        tracker.protocol = protocol;
+        tracker.endpoint = endpoint;
+        tracker.attempt_count = attempt_count;
         let state = Arc::new(Mutex::new(tracker));
         let stream = body.into_data_stream();
         let usage_stream = UsageStream {
@@ -659,12 +988,30 @@ pub async fn wrap_response(
             Ok(b) => b,
             Err(err) => {
                 tracing::warn!("Failed to read upstream response body: {}", err);
+                // Defer refund when a Drop-guarded QuotaReservation is present so
+                // retries/fallbacks in process_request do not double-refund.
+                if attribution.quota_reservation.is_none() {
+                    attribution.refund_reserved_tokens();
+                }
                 metrics
                     .error_total
                     .with_label_values(&[route_label(route), &router])
                     .inc();
                 logger.log_gateway_error(route_label(route), &router);
-                logger.log_failure(
+                let total_latency_ms = telemetry
+                    .request_start
+                    .map(|start| start.elapsed().as_millis() as f64)
+                    .or(latency_ms);
+                let fail_telemetry = UsageTelemetry {
+                    is_stream: false,
+                    ttft_ms: None,
+                    total_latency_ms,
+                    upstream_model: telemetry.upstream_model,
+                    protocol,
+                    endpoint,
+                    attempt_count,
+                };
+                logger.log_failure_with_telemetry(
                     request_id.as_deref(),
                     &team_id,
                     &router,
@@ -679,6 +1026,7 @@ pub async fn wrap_response(
                     Some(&err.to_string()),
                     &client_info,
                     session_key.as_deref(),
+                    &fail_telemetry,
                 );
                 return upstream_body_error_response(route, is_timeout_error(&err));
             }
@@ -700,9 +1048,21 @@ pub async fn wrap_response(
         state.client_info = client_info;
         state.req_hash = request_hash;
         state.session_key = session_key;
+        state.team_rate_limiter = attribution.team_rate_limiter.clone();
+        state.quota_reservation = attribution.quota_reservation.clone();
+        state.tpm_limit = attribution.tpm_limit;
+        state.estimated_tokens = attribution.estimated_tokens;
+        state.is_stream = false;
+        state.request_start = telemetry.request_start;
+        state.upstream_model = telemetry.upstream_model;
+        state.protocol = protocol;
+        state.endpoint = endpoint;
+        state.attempt_count = attempt_count;
 
         if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
             state.extract_usage(&json);
+            state.flush();
+        } else {
             state.flush();
         }
 
@@ -733,9 +1093,14 @@ mod tests {
             matched_rule: Some("m1-*".to_string()),
             model: "minimax-m3".to_string(),
             route_label: "openai",
+            endpoint: Some("POST /v1/chat/completions".to_string()),
             client_info: crate::utils::ClientInfo::default(),
             session_key: None,
             req_hash: None,
+            team_rate_limiter: None,
+            quota_reservation: None,
+            tpm_limit: None,
+            estimated_tokens: 0,
         }
     }
 
@@ -962,7 +1327,7 @@ mod tests {
         let (dir, logger) = create_test_logger();
         let metrics = create_test_metrics();
 
-        let tracker = UsageTrackerState::new(
+        let mut tracker = UsageTrackerState::new(
             "team1".to_string(),
             Some("req-1".to_string()),
             "r1".to_string(),
@@ -1328,5 +1693,136 @@ mod tests {
             dir.path().join("apex.db").exists(),
             "usage should be persisted in SQLite"
         );
+    }
+
+    #[test]
+    fn usage_stream_flushes_once_on_drop_after_partial_sse() {
+        let (dir, logger) = create_test_logger();
+        let metrics = create_test_metrics();
+
+        let mut tracker = UsageTrackerState::new(
+            "team1".to_string(),
+            Some("req-drop".to_string()),
+            "r1".to_string(),
+            Some("gpt-*".to_string()),
+            "c1".to_string(),
+            "gpt-4".to_string(),
+            logger,
+            metrics,
+            Some(12.0),
+            false,
+        );
+        tracker.process_chunk(
+            b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            true,
+        );
+        let state = Arc::new(Mutex::new(tracker));
+        let empty = futures::stream::empty::<Result<Bytes, io::Error>>();
+        {
+            let _stream = UsageStream {
+                inner: empty,
+                state: state.clone(),
+                route: RouteKind::Openai,
+                failed: false,
+            };
+            // Dropped without polling to completion.
+        }
+        // Calling flush again must be a no-op (no duplicate row).
+        state.lock().unwrap().flush();
+
+        let db = Database::new(Some(dir.path().to_string_lossy().to_string())).unwrap();
+        let (records, total) = db
+            .get_usage_records(None, None, None, None, None, None, None, 10, 0)
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(records[0].input_tokens, 10);
+        assert_eq!(records[0].output_tokens, 5);
+    }
+
+    #[test]
+    fn sse_ttft_ignores_ping_and_role_only_chunks() {
+        let (dir, logger) = create_test_logger();
+        let metrics = create_test_metrics();
+
+        let mut tracker = UsageTrackerState::new(
+            "team1".to_string(),
+            Some("req-ttft".to_string()),
+            "r1".to_string(),
+            Some("gpt-*".to_string()),
+            "c1".to_string(),
+            "gpt-4".to_string(),
+            logger,
+            metrics,
+            Some(10.0),
+            false,
+        );
+        tracker.is_stream = true;
+        tracker.request_start = Some(Instant::now() - std::time::Duration::from_millis(50));
+        tracker.upstream_model = Some("gpt-4-turbo".to_string());
+        tracker.protocol = Some("openai".to_string());
+        tracker.endpoint = Some("POST /v1/chat/completions".to_string());
+        tracker.attempt_count = 2;
+
+        // Ping and role-only OpenAI chunks should NOT lock in first_token_ms.
+        tracker.process_sse_line(r#"data: {"type":"ping"}"#);
+        assert!(tracker.first_sse_event_ms.is_none());
+        assert!(tracker.first_token_ms.is_none());
+
+        tracker.process_sse_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#);
+        assert!(tracker.first_sse_event_ms.is_some());
+        assert!(tracker.first_token_ms.is_none());
+
+        tracker.process_sse_line(r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#);
+        assert!(tracker.first_token_ms.is_some());
+        let ttft = tracker.first_token_ms.unwrap();
+
+        tracker.process_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}"#,
+        );
+        tracker.flush();
+
+        let db = Database::new(Some(dir.path().to_string_lossy().to_string())).unwrap();
+        let (records, _) = db
+            .get_usage_records(None, None, None, None, None, None, None, 10, 0)
+            .unwrap();
+        assert!(records[0].is_stream);
+        assert!(records[0].ttft_ms.unwrap() >= ttft);
+        assert!(records[0].total_latency_ms.unwrap() >= records[0].ttft_ms.unwrap());
+        assert_eq!(records[0].upstream_model.as_deref(), Some("gpt-4-turbo"));
+        assert_eq!(records[0].protocol.as_deref(), Some("openai"));
+        assert_eq!(
+            records[0].endpoint.as_deref(),
+            Some("POST /v1/chat/completions")
+        );
+        assert_eq!(records[0].attempt_count, 2);
+    }
+
+    #[test]
+    fn anthropic_ttft_captures_content_block_delta_not_message_start() {
+        let (_dir, logger) = create_test_logger();
+        let metrics = create_test_metrics();
+
+        let mut tracker = UsageTrackerState::new(
+            "team1".to_string(),
+            Some("req-ant".to_string()),
+            "r1".to_string(),
+            Some("claude-*".to_string()),
+            "c1".to_string(),
+            "claude".to_string(),
+            logger,
+            metrics,
+            Some(10.0),
+            false,
+        );
+        tracker.is_stream = true;
+        tracker.request_start = Some(Instant::now() - std::time::Duration::from_millis(20));
+
+        tracker.process_sse_line(
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+        );
+        assert!(tracker.first_token_ms.is_none());
+
+        tracker.process_sse_line(r#"data: {"type":"content_block_delta","delta":{"text":"ok"}}"#);
+        assert!(tracker.first_token_ms.is_some());
     }
 }

@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::utils::mask_secret;
 
 use super::super::AppState;
-use super::super::auth::enforce_global_auth;
+use super::super::auth::{AdminPrincipal, authenticate_admin, enforce_global_auth};
 use super::super::errors::error_response;
 
 // ---- masked api_key reveal endpoints --------------------------------------
@@ -60,18 +60,31 @@ pub(crate) async fn handle_admin_team_reveal_api_key(
 ) -> Response<Body> {
     let (parts, _body) = req.into_parts();
     let config = state.config.read().unwrap().clone();
-    if let Err(resp) = enforce_global_auth(&state, &parts.headers) {
-        return resp;
-    }
+    let principal = match authenticate_admin(&state, &parts.headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     match config.teams.iter().find(|team| team.id == team_id) {
-        Some(team) => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "id": team.id, "api_key": team.api_key }).to_string(),
-            ))
-            .unwrap(),
+        Some(team) => {
+            let actor = match &principal {
+                AdminPrincipal::Session(user) => user.email.as_str(),
+                AdminPrincipal::ApiKey => "admin_api_key",
+                AdminPrincipal::Open => "open_mode",
+            };
+            tracing::warn!(
+                team_id = %team.id,
+                actor = %actor,
+                "Audit: team API key revealed"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "id": team.id, "api_key": team.api_key }).to_string(),
+                ))
+                .unwrap()
+        }
         None => error_response(StatusCode::NOT_FOUND, "Team not found"),
     }
 }

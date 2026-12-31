@@ -1,6 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import Empty from '../components/Empty.tsx'
+import PageHeader from '../components/PageHeader.tsx'
+import { TableSkeleton } from '../components/Skeleton.tsx'
 import MiniBars from '../components/MiniBars.tsx'
 import StatusPill from '../components/StatusPill.tsx'
 import { api } from '../lib/api.ts'
@@ -75,16 +77,12 @@ export default function ModelsPage() {
     <>
       <Topbar breadcrumbs={[{ label: 'Configure' }, { label: 'Models' }]} />
       <div className="page-pad">
-        <div className="page-head">
-          <h1 className="page-title">Models</h1>
-          <p className="page-sub">Aliases, mappings, and per-model usage. Defined via router rules in the config.</p>
-        </div>
+        <PageHeader
+          title="Models"
+          subtitle="Aliases, mappings, and per-model usage. Defined via router rules in the config."
+        />
 
-        {isLoading && (
-          <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
-            <span className="spinner" style={{ width: 20, height: 20 }} />
-          </div>
-        )}
+        {isLoading && <TableSkeleton rows={6} />}
 
         {error && (
           <div style={{ padding: '12px 16px', background: 'var(--err-soft)', color: 'var(--err)', borderRadius: 'var(--r-md)', fontSize: 13 }}>
@@ -101,7 +99,8 @@ export default function ModelsPage() {
         )}
 
         {modelRows.length > 0 && (
-          <div className="card">
+          <div className="card" style={{ overflow: 'hidden' }}>
+            <div className="table-wrap">
             <table className="table">
               <thead>
                 <tr>
@@ -168,6 +167,7 @@ export default function ModelsPage() {
                 })}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 

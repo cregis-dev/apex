@@ -817,8 +817,7 @@ export default function RoutersPage() {
               Cancel
             </button>
             <button
-              className="btn btn-sm"
-              style={{ background: 'var(--err)', color: '#fff', borderColor: 'transparent' }}
+              className="btn btn-sm btn-danger"
               disabled={deleteMutation.isPending || teamsReferencingPending.length > 0}
               onClick={() => pendingDelete && deleteMutation.mutate(pendingDelete.name)}
               title={teamsReferencingPending.length > 0 ? 'Remove the router from all users’ allowed_routers first' : 'Delete this router'}
@@ -839,7 +838,7 @@ export default function RoutersPage() {
             {teamsReferencingPending.length > 0 ? (
               <div style={{
                 padding: '10px 12px', borderRadius: 'var(--r-sm)',
-                background: 'var(--warn-soft)', color: 'oklch(0.42 0.1 70)',
+                background: 'var(--warn-soft)', color: 'var(--warn-ink)',
                 fontSize: 12, marginTop: 10,
               }}>
                 <div style={{ fontWeight: 600, marginBottom: 6 }}>

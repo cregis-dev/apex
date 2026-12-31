@@ -7,6 +7,7 @@ export type IconName =
   | 'eye' | 'eye-off' | 'trash' | 'edit' | 'play' | 'pause' | 'filter'
   | 'download' | 'upload' | 'alert' | 'info' | 'logo' | 'dot-grip'
   | 'arrow-right' | 'external' | 'refresh' | 'zap' | 'shield' | 'book'
+  | 'sun' | 'moon' | 'panel-left' | 'command'
 
 interface IconProps {
   name: IconName
@@ -54,6 +55,10 @@ const PATHS: Record<IconName, React.ReactNode> = {
   zap: <><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></>,
   shield: <><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></>,
   book: <><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></>,
+  sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></>,
+  moon: <><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></>,
+  'panel-left': <><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></>,
+  command: <><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></>,
 }
 
 export default function Icon({ name, size = 16, className, style }: IconProps) {

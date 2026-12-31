@@ -13,11 +13,13 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 
 use crate::converters::convert_openai_response_to_anthropic;
+use crate::database::UsageTelemetry;
 use crate::gemini_compat::gemini_replay_missing_signature;
 use crate::middleware::auth::TeamContext;
 use crate::middleware::compliance::OriginalModelName;
+use crate::middleware::policy::{EffectiveTpmLimit, EstimatedTokens};
 use crate::providers::{RouteKind, prepare_request};
-use crate::usage::Attribution;
+use crate::usage::{Attribution, TelemetryContext};
 
 use super::auth::enforce_global_key;
 use super::errors::{format_error_chain, protocol_error_response};
@@ -338,7 +340,7 @@ pub(super) async fn process_request(
     tracing::info!(
         "Request Received: {} {} {}",
         parts.method,
-        parts.uri,
+        crate::utils::redact_uri_query(&parts.uri),
         auth_info
     );
 
@@ -411,6 +413,28 @@ pub(super) async fn process_request(
         RouteKind::Anthropic => "anthropic",
         RouteKind::GeminiNative => "gemini_native",
     };
+    let estimated_tokens = parts
+        .extensions
+        .get::<EstimatedTokens>()
+        .map(|e| e.0)
+        .unwrap_or(0);
+    let tpm_limit = parts
+        .extensions
+        .get::<EffectiveTpmLimit>()
+        .map(|e| e.0)
+        .unwrap_or_else(|| {
+            config
+                .teams
+                .iter()
+                .find(|t| t.id == team_id)
+                .and_then(|t| config.resolve_effective_limit(t).tpm)
+        });
+    let quota_reservation = parts
+        .extensions
+        .get::<Arc<crate::middleware::ratelimit::QuotaReservation>>()
+        .cloned();
+    let path_for_endpoint = path_override.as_deref().unwrap_or_else(|| parts.uri.path());
+    let endpoint = Some(format!("{} {}", parts.method, path_for_endpoint));
     let attribution = Attribution {
         request_id: request_id.clone(),
         team_id: team_id.clone(),
@@ -418,9 +442,14 @@ pub(super) async fn process_request(
         matched_rule: matched_rule.clone(),
         model: model_name_str.to_string(),
         route_label,
+        endpoint: endpoint.clone(),
         client_info: client_info.clone(),
         session_key: session_key.clone(),
         req_hash: req_hash.clone(),
+        team_rate_limiter: Some(state.team_rate_limiter.clone()),
+        quota_reservation,
+        tpm_limit,
+        estimated_tokens,
     };
 
     if channels.is_empty() {
@@ -470,6 +499,7 @@ pub(super) async fn process_request(
 
     let mut index = 0;
     let mut fallback_triggered = false;
+    let mut total_attempts: u32 = 0;
 
     while index < channels.len() {
         let channel = channels[index];
@@ -585,6 +615,7 @@ pub(super) async fn process_request(
             let adapter = state.providers.adapter_for(channel, route);
 
             let start = std::time::Instant::now();
+            total_attempts = total_attempts.saturating_add(1);
 
             let req_future = state
                 .client
@@ -660,7 +691,7 @@ pub(super) async fn process_request(
                                 .wrap_response(team_id.clone(), effective_bytes.clone(), response)
                                 .await;
                         }
-                        let wrapped = crate::usage::wrap_response(
+                        let wrapped = crate::usage::wrap_response_with_telemetry(
                             response,
                             route,
                             &attribution,
@@ -669,6 +700,11 @@ pub(super) async fn process_request(
                             state.metrics.clone(),
                             Some(elapsed),
                             fallback_triggered,
+                            TelemetryContext {
+                                request_start: Some(start),
+                                upstream_model: effective_model.clone(),
+                                attempt_count: total_attempts,
+                            },
                         )
                         .await;
                         if crate::usage::is_upstream_body_error_response(&wrapped) {
@@ -783,7 +819,16 @@ pub(super) async fn process_request(
                         if !stored_error_body.is_empty() {
                             tracing::warn!("Upstream Error Body: {}", stored_error_body);
                         }
-                        attribution.log_failure(
+                        let fail_telemetry = UsageTelemetry {
+                            is_stream: false,
+                            ttft_ms: None,
+                            total_latency_ms: Some(start.elapsed().as_millis() as f64),
+                            upstream_model: effective_model.clone(),
+                            protocol: Some(route_label.to_string()),
+                            endpoint: endpoint.clone(),
+                            attempt_count: total_attempts.max(1) as i64,
+                        };
+                        attribution.log_failure_with_telemetry(
                             &state.usage_logger,
                             &channel.name,
                             Some(elapsed),
@@ -794,6 +839,7 @@ pub(super) async fn process_request(
                                 .unwrap_or("upstream request failed"),
                             provider_trace_id.as_deref(),
                             Some(stored_error_body.as_str()),
+                            &fail_telemetry,
                         );
 
                         // Convert error if needed (e.g. for Anthropic)
@@ -897,7 +943,16 @@ pub(super) async fn process_request(
         .last()
         .map(|channel| channel.name.as_str())
         .unwrap_or("unresolved");
-    attribution.log_failure(
+    let fail_telemetry = UsageTelemetry {
+        is_stream: false,
+        ttft_ms: None,
+        total_latency_ms: None,
+        upstream_model: None,
+        protocol: Some(route_label.to_string()),
+        endpoint: endpoint.clone(),
+        attempt_count: total_attempts.max(1) as i64,
+    };
+    attribution.log_failure_with_telemetry(
         &state.usage_logger,
         last_channel,
         None,
@@ -906,6 +961,7 @@ pub(super) async fn process_request(
         "all channels failed",
         None,
         None,
+        &fail_telemetry,
     );
 
     protocol_error_response(route, StatusCode::BAD_GATEWAY, "all channels failed")
@@ -1002,6 +1058,27 @@ pub(super) async fn process_gemini_native_direct_pass(
         );
     };
     let matched_rule = selection.matched_rule.clone();
+    let estimated_tokens = parts
+        .extensions
+        .get::<EstimatedTokens>()
+        .map(|e| e.0)
+        .unwrap_or(0);
+    let tpm_limit = parts
+        .extensions
+        .get::<EffectiveTpmLimit>()
+        .map(|e| e.0)
+        .unwrap_or_else(|| {
+            config
+                .teams
+                .iter()
+                .find(|t| t.id == team_id)
+                .and_then(|t| config.resolve_effective_limit(t).tpm)
+        });
+    let quota_reservation = parts
+        .extensions
+        .get::<Arc<crate::middleware::ratelimit::QuotaReservation>>()
+        .cloned();
+    let gemini_endpoint = Some(format!("{} {}", parts.method, parts.uri.path()));
     let attribution = Attribution {
         request_id: request_id.clone(),
         team_id: team_id.clone(),
@@ -1009,9 +1086,14 @@ pub(super) async fn process_gemini_native_direct_pass(
         matched_rule: matched_rule.clone(),
         model: routing_model.clone(),
         route_label,
+        endpoint: gemini_endpoint.clone(),
         client_info: client_info.clone(),
         session_key: None,
         req_hash: None,
+        team_rate_limiter: Some(state.team_rate_limiter.clone()),
+        quota_reservation,
+        tpm_limit,
+        estimated_tokens,
     };
 
     let Some(channel) = config
@@ -1165,7 +1247,7 @@ pub(super) async fn process_gemini_native_direct_pass(
     // Native-Gemini direct-pass streams the request body without buffering it,
     // so there is nothing to fingerprint here; the attribution carries NULL for
     // both the request fingerprint and the conversation/session key.
-    let wrapped = crate::usage::wrap_response(
+    let wrapped = crate::usage::wrap_response_with_telemetry(
         response,
         route,
         &attribution,
@@ -1174,6 +1256,11 @@ pub(super) async fn process_gemini_native_direct_pass(
         state.metrics.clone(),
         Some(elapsed),
         false,
+        TelemetryContext {
+            request_start: Some(start),
+            upstream_model: Some(routing_model.clone()),
+            attempt_count: 1,
+        },
     )
     .await;
     state.access_audit.audit(

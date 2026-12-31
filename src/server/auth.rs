@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 
 use crate::database::{AdminRole, AdminUser};
+use crate::utils::constant_time_eq;
 
 use super::AppState;
 use super::admin_auth::{
@@ -179,14 +180,6 @@ pub(super) fn enforce_global_key(
         tracing::warn!("Auth Failed: No valid token found in Authorization or x-api-key headers.");
         Err(error_response(StatusCode::UNAUTHORIZED, "unauthorized"))
     }
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn read_auth_token(headers: &HeaderMap, key: &str) -> Option<String> {

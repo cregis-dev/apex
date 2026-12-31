@@ -395,6 +395,7 @@ mod tests {
             policy: crate::config::TeamPolicy {
                 allowed_routers: vec!["test-router".to_string()],
                 allowed_models: Some(vec!["gpt-4".to_string()]),
+                limit_policy: None,
                 rate_limit: None,
             },
             group: None,
@@ -479,6 +480,7 @@ mod tests {
             policy: crate::config::TeamPolicy {
                 allowed_routers: vec!["test-router".to_string()],
                 allowed_models,
+                limit_policy: None,
                 rate_limit: None,
             },
             group: None,

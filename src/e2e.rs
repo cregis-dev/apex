@@ -175,6 +175,7 @@ pub fn build_config(env: &E2eEnv, config_path: &Path) -> Config {
             policy: TeamPolicy {
                 allowed_routers: vec![env.router_name.clone()],
                 allowed_models: Some(vec![env.test_model.clone()]),
+                limit_policy: None,
                 rate_limit: None,
             },
             group: None,
@@ -184,6 +185,9 @@ pub fn build_config(env: &E2eEnv, config_path: &Path) -> Config {
         retention: Default::default(),
         pricing: None,
         profiling: None,
+        limit_policies: vec![],
+        group_limit_policies: Default::default(),
+        default_limit_policy: None,
     }
 }
 

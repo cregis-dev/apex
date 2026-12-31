@@ -16,7 +16,13 @@ export interface Overview {
   total_tokens: number
   input_tokens: number
   output_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  cache_hit_rate?: number
   avg_latency_ms: number
+  ttft_p50_ms?: number | null
+  total_latency_p50_ms?: number | null
+  decode_tps?: number | null
   success_rate: number
   delta: OverviewDelta
 }
@@ -25,11 +31,16 @@ export interface TrendPoint {
   bucket: string
   label: string
   requests: number
+  error_count?: number
   input_tokens: number
   output_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
   total_tokens: number
   error_rate: number
   avg_latency_ms: number
+  ttft_p50_ms?: number | null
+  decode_tps?: number | null
   success_rate: number
 }
 
@@ -110,11 +121,57 @@ export interface SystemReliabilitySection {
 }
 
 export interface FilterOptions {
+  groups?: string[]
   teams: string[]
   models: string[]
   routers: string[]
   channels: string[]
   clients: string[]
+}
+
+export interface PerformanceItem {
+  channel: string
+  model: string
+  upstream_model?: string | null
+  requests: number
+  errors: number
+  error_rate: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  cache_hit_rate: number
+  latency_p50_ms: number
+  latency_p95_ms: number
+  ttft_p50_ms?: number | null
+  ttft_p95_ms?: number | null
+  total_p50_ms?: number | null
+  total_p95_ms?: number | null
+  decode_tps?: number | null
+  stream_output_tokens: number
+  stream_decode_ms: number
+  cost?: number | null
+  sample_record_id: number
+}
+
+export interface ErrorCodeCount {
+  status_code: number
+  count: number
+}
+
+export interface ErrorCauseItem {
+  status_code: number
+  channel: string
+  model: string
+  reason: string
+  count: number
+  sample_record_id: number
+}
+
+export interface ErrorBreakdownSection {
+  total_errors: number
+  by_status_code: ErrorCodeCount[]
+  top_causes: ErrorCauseItem[]
 }
 
 // --- cost section (present only when `pricing` is configured on the backend) ---
@@ -156,6 +213,10 @@ export interface CostSection {
   delta_actual_cost: number
   /** 1 - actual/reference (how much cheaper than list PAYG). */
   effective_discount: number
+  /** Estimated savings from prompt cache hits under PAYG rules. */
+  cache_saved_estimate?: number
+  /** Window duration in seconds (used for 30d run-rate projection). */
+  window_secs?: number
   by_member: CostMemberItem[]
   by_model: CostModelItem[]
   subscriptions: SubscriptionItem[]
@@ -234,6 +295,10 @@ export interface AnalyticsResponse {
   model_router: ModelRouterSection
   /** Per-client (tool) usage breakdown; records without a detected client bucket as "Unknown". */
   client_usage: ShareItem[]
+  /** Per-(channel, model) performance & latency metrics. */
+  performance?: PerformanceItem[]
+  /** Aggregated error status codes and normalized causes. */
+  errors?: ErrorBreakdownSection
   /** Cost breakdown — omitted entirely when the backend has no `pricing` configured. */
   cost?: CostSection
   /** Behavior/abuse detection — omitted entirely when `profiling` is not enabled. */
@@ -277,6 +342,15 @@ export interface UsageRecord {
    * conversation. Null when the body carried no conversation array.
    */
   session_key: string | null
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  is_stream?: boolean
+  ttft_ms?: number | null
+  total_latency_ms?: number | null
+  upstream_model?: string | null
+  protocol?: string | null
+  endpoint?: string | null
+  attempt_count?: number
 }
 
 /** One captured gateway log line, streamed from `/api/cp/logs/stream`. */
@@ -500,16 +574,105 @@ export interface UpdateRouterRequest {
   fallback_channels?: string[]
 }
 
-// --- /admin/teams ---
+// --- /admin/teams & /admin/limit-policies ---
+
+export type LimitPolicyMode = 'enforce' | 'warn'
 
 export interface RateLimit {
   rpm: number | null
   tpm: number | null
+  rpd?: number | null
+  tpd?: number | null
+  rpmo?: number | null
+  tpmo?: number | null
+}
+
+export interface LimitPolicy {
+  name: string
+  description?: string | null
+  mode: LimitPolicyMode
+  rpm?: number | null
+  tpm?: number | null
+  rpd?: number | null
+  tpd?: number | null
+  rpmo?: number | null
+  tpmo?: number | null
+}
+
+export interface EffectiveLimit {
+  source: 'none' | 'custom' | 'user_policy' | 'group_policy' | 'default_policy' | 'custom_override'
+  policy_name: string | null
+  mode: LimitPolicyMode
+  rpm: number | null
+  tpm: number | null
+  rpd: number | null
+  tpd: number | null
+  rpmo: number | null
+  tpmo: number | null
+}
+
+export interface TeamPeriodUsage {
+  day_requests: number
+  day_tokens: number
+  month_requests: number
+  month_tokens: number
+}
+
+export interface LimitPoliciesResponse {
+  policies: LimitPolicy[]
+  group_bindings: Record<string, string>
+  default_policy: string | null
+  templates: LimitPolicy[]
+  usage: Record<string, TeamPeriodUsage>
+}
+
+export interface LimitBindingsUpdate {
+  default_policy?: string | null
+  group_bindings?: Record<string, string | null>
+  team_bindings?: {
+    team_ids: string[]
+    limit_policy: string | null
+  }
+}
+
+export interface LimitSimulationRequest {
+  rpm?: number | null
+  tpm?: number | null
+  rpd?: number | null
+  tpd?: number | null
+  rpmo?: number | null
+  tpmo?: number | null
+  group?: string | null
+  team_ids?: string[]
+  days?: number
+}
+
+export interface SimulationUserHit {
+  team_id: string
+  peak_rpm: number
+  peak_tpm: number
+  peak_rpd: number
+  peak_tpd: number
+  total_requests_7d: number
+  total_tokens_7d: number
+  exceeded_dimensions: string[]
+}
+
+export interface LimitSimulationResult {
+  window_days: number
+  evaluated_users: number
+  affected_users_count: number
+  rpm_hit_minutes: number
+  tpm_hit_minutes: number
+  rpd_hit_days: number
+  tpd_hit_days: number
+  affected_users: SimulationUserHit[]
 }
 
 export interface TeamPolicy {
   allowed_routers: string[]
   allowed_models: string[] | null
+  limit_policy?: string | null
   rate_limit: RateLimit | null
 }
 
@@ -523,6 +686,7 @@ export interface AdminTeam {
   /** Defaults to true. When false, all model requests from this team are rejected. */
   enabled: boolean
   policy: TeamPolicy
+  effective_limit?: EffectiveLimit
   /**
    * Present on create and api_key reset responses — the *unmasked* full
    * api_key. List/update/delete responses never include the key; fetch the
@@ -546,7 +710,8 @@ export interface CreateTeamRequest {
   api_key?: string
   allowed_routers?: string[]
   allowed_models?: string[] | null
-  rate_limit?: { rpm: number | null; tpm: number | null } | null
+  limit_policy?: string | null
+  rate_limit?: RateLimit | null
 }
 
 export interface UpdateTeamRequest {
@@ -554,7 +719,8 @@ export interface UpdateTeamRequest {
   enabled?: boolean
   allowed_routers?: string[]
   allowed_models?: string[] | null
-  rate_limit?: { rpm: number | null; tpm: number | null } | null
+  limit_policy?: string | null
+  rate_limit?: RateLimit | null
 }
 
 // --- /api/cp/info ---
@@ -590,6 +756,7 @@ export type TimeRange = '1h' | '24h' | '7d' | '30d'
 
 export interface AnalyticsParams {
   range?: TimeRange
+  group?: string
   team_id?: string
   router?: string
   channel?: string
@@ -603,6 +770,7 @@ export interface RecordsParams extends AnalyticsParams {
   since_timestamp?: string
   since_id?: number
   status?: string
+  session_key?: string
 }
 
 // --- control-plane administrators (passkeys) ---

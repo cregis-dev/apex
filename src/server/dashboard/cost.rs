@@ -1,5 +1,5 @@
 use crate::config::Channel;
-use crate::database::{RollupRow, UsageRecord as DashboardUsageRecord};
+use crate::database::{ChannelModelTokenTotals, RollupRow, UsageRecord as DashboardUsageRecord};
 
 use super::sections::percent_change;
 use super::*;
@@ -28,13 +28,163 @@ pub(super) fn reference_cost_of(
     }
 }
 
+/// Compute previous-window actual cost directly from SQL-grouped
+/// `(channel, model)` token totals instead of materializing all raw rows.
+pub(super) fn previous_actual_cost_from_totals(
+    prev_totals: &[ChannelModelTokenTotals],
+    pricing: &crate::config::Pricing,
+    channels: &[Channel],
+    window_secs: f64,
+    filtered: bool,
+) -> f64 {
+    use std::collections::HashMap;
+
+    let unit = pricing.unit.max(1.0);
+    let channel_rule: HashMap<&str, &str> = channels
+        .iter()
+        .filter_map(|ch| ch.pricing.as_deref().map(|r| (ch.name.as_str(), r)))
+        .collect();
+    let rules: HashMap<&str, &crate::config::PricingRule> =
+        pricing.rules.iter().map(|r| (r.name.as_str(), r)).collect();
+    let month_secs = 30.0 * 86_400.0;
+    let window_fraction = window_secs.max(0.0) / month_secs;
+
+    let mut actual = 0.0;
+    let mut sub_seen: HashMap<&str, f64> = HashMap::new();
+
+    for row in prev_totals {
+        let Some(rule) = channel_rule
+            .get(row.channel.as_str())
+            .and_then(|name| rules.get(name).copied())
+        else {
+            continue;
+        };
+        if rule.is_subscription() {
+            let toks = (row.input_tokens.max(0)
+                + row.output_tokens.max(0)
+                + row.cache_read_tokens.max(0)
+                + row.cache_write_tokens.max(0)) as f64;
+            *sub_seen.entry(rule.name.as_str()).or_insert(0.0) += toks;
+        } else if let Some(p) = rule.price_for(&row.model) {
+            actual += (p.input * row.input_tokens.max(0) as f64
+                + p.output * row.output_tokens.max(0) as f64
+                + p.cache_read_rate() * row.cache_read_tokens.max(0) as f64
+                + p.cache_write_rate() * row.cache_write_tokens.max(0) as f64)
+                / unit;
+        }
+    }
+
+    if filtered {
+        for (name, toks) in sub_seen {
+            if toks > 0.0
+                && let Some(rule) = rules.get(name)
+            {
+                actual += rule.monthly_fee * window_fraction;
+            }
+        }
+    } else {
+        let all_sub_names: std::collections::HashSet<&str> = channel_rule
+            .values()
+            .filter_map(|name| {
+                rules
+                    .get(name)
+                    .copied()
+                    .filter(|r| r.is_subscription())
+                    .map(|r| r.name.as_str())
+            })
+            .collect();
+        for name in all_sub_names {
+            if let Some(rule) = rules.get(name) {
+                actual += rule.monthly_fee * window_fraction;
+            }
+        }
+    }
+
+    actual
+}
+
 /// Build the cost section: each record bills under the rule its channel selects.
 /// PAYG rules charge the reference cost; subscription rules split an accrued
 /// monthly fee across their traffic by reference share. Records whose channel
 /// selects no (or an unknown) rule are untracked and excluded.
+#[cfg(test)]
 pub(super) fn build_cost_section(
     current: &[DashboardUsageRecord],
     previous: &[DashboardUsageRecord],
+    pricing: &crate::config::Pricing,
+    channels: &[Channel],
+    teams: &[crate::config::Team],
+    window_secs: f64,
+    filtered: bool,
+) -> DashboardCostSection {
+    use std::collections::HashMap;
+    let unit = pricing.unit.max(1.0);
+    let channel_rule: HashMap<&str, &str> = channels
+        .iter()
+        .filter_map(|ch| ch.pricing.as_deref().map(|r| (ch.name.as_str(), r)))
+        .collect();
+    let rules: HashMap<&str, &crate::config::PricingRule> =
+        pricing.rules.iter().map(|r| (r.name.as_str(), r)).collect();
+    let rule_for = |rec: &DashboardUsageRecord| -> Option<&crate::config::PricingRule> {
+        channel_rule
+            .get(rec.channel.as_str())
+            .and_then(|name| rules.get(name).copied())
+    };
+    let sub_rules: HashMap<&str, &crate::config::PricingRule> = if filtered {
+        current
+            .iter()
+            .filter_map(&rule_for)
+            .filter(|r| r.is_subscription())
+            .map(|r| (r.name.as_str(), r))
+            .collect()
+    } else {
+        channel_rule
+            .values()
+            .filter_map(|name| {
+                rules
+                    .get(name)
+                    .copied()
+                    .filter(|r| r.is_subscription())
+                    .map(|r| (r.name.as_str(), r))
+            })
+            .collect()
+    };
+    let month_secs = 30.0 * 86_400.0;
+    let accrued = |fee: f64| fee * (window_secs.max(0.0) / month_secs);
+    let mut prev_sub_toks: HashMap<&str, f64> = HashMap::new();
+    let mut prev_actual = 0.0;
+    for rec in previous {
+        if let Some(rule) = rule_for(rec) {
+            if rule.is_subscription() {
+                *prev_sub_toks.entry(rule.name.as_str()).or_insert(0.0) += (rec.input_tokens.max(0)
+                    + rec.output_tokens.max(0)
+                    + rec.cache_read_tokens.max(0)
+                    + rec.cache_write_tokens.max(0))
+                    as f64;
+            } else {
+                prev_actual += reference_cost_of(rec, rule, unit);
+            }
+        }
+    }
+    for (name, rule) in &sub_rules {
+        if prev_sub_toks.get(*name).copied().unwrap_or(0.0) > 0.0 || !filtered {
+            prev_actual += accrued(rule.monthly_fee);
+        }
+    }
+    build_cost_section_with_prev_cost(
+        current,
+        prev_actual,
+        pricing,
+        channels,
+        teams,
+        window_secs,
+        filtered,
+    )
+}
+
+pub(super) fn build_cost_section_with_prev_cost(
+    current: &[DashboardUsageRecord],
+    prev_actual: f64,
     pricing: &crate::config::Pricing,
     channels: &[Channel],
     teams: &[crate::config::Team],
@@ -46,7 +196,7 @@ pub(super) fn build_cost_section(
 ) -> DashboardCostSection {
     use std::collections::HashMap;
 
-    let unit = pricing.unit;
+    let unit = pricing.unit.max(1.0);
     // channel name -> selected rule name
     let channel_rule: HashMap<&str, &str> = channels
         .iter()
@@ -139,11 +289,20 @@ pub(super) fn build_cost_section(
     let mut by_model: HashMap<String, (f64, f64)> = HashMap::new();
     let mut actual_total = 0.0;
     let mut reference_total = 0.0;
+    let mut cache_saved_estimate = 0.0;
 
     for rec in current {
         let Some(rule) = rule_for(rec) else { continue };
         let reference = reference_cost_of(rec, rule, unit);
         let actual = actual_of(rule, rec, reference, &cur_tok_totals);
+        if !rule.is_subscription()
+            && rec.cache_read_tokens > 0
+            && let Some(p) = rule.price_for(&rec.model)
+        {
+            cache_saved_estimate += ((p.input - p.cache_read_rate()).max(0.0)
+                * rec.cache_read_tokens as f64)
+                / unit.max(1.0);
+        }
         reference_total += reference;
         actual_total += actual;
         let m = by_member.entry(rec.team_id.clone()).or_insert((0.0, 0.0));
@@ -179,21 +338,6 @@ pub(super) fn build_cost_section(
         })
         .collect();
     subscriptions.sort_by(|a, b| b.accrued_fee.total_cmp(&a.accrued_fee));
-
-    // Previous-window actual (for the delta), same rules.
-    let prev_tok_totals = sub_token_total(previous);
-    let mut prev_actual = 0.0;
-    for rec in previous {
-        if let Some(rule) = rule_for(rec) {
-            let reference = reference_cost_of(rec, rule, unit);
-            prev_actual += actual_of(rule, rec, reference, &prev_tok_totals);
-        }
-    }
-    for (name, rule) in &sub_rules {
-        if prev_tok_totals.get(*name).copied().unwrap_or(0.0) <= 0.0 {
-            prev_actual += accrued(rule.monthly_fee);
-        }
-    }
 
     let mut by_member: Vec<DashboardCostMemberItem> = by_member
         .into_iter()
@@ -231,6 +375,8 @@ pub(super) fn build_cost_section(
         } else {
             0.0
         },
+        cache_saved_estimate,
+        window_secs,
         by_member,
         by_model,
         subscriptions,
@@ -302,6 +448,13 @@ mod tests {
             cache_write_tokens: cache_write,
             req_hash: None,
             session_key: None,
+            is_stream: false,
+            ttft_ms: None,
+            total_latency_ms: None,
+            upstream_model: None,
+            protocol: None,
+            endpoint: None,
+            attempt_count: 1,
         }
     }
 

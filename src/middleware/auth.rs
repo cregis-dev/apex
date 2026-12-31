@@ -39,7 +39,11 @@ pub async fn team_auth(
     let team_id = if let Some(api_key) = api_key_opt {
         let config = state.config.read().unwrap();
         // 1. Check Teams
-        if let Some(team) = config.teams.iter().find(|t| t.api_key == api_key) {
+        if let Some(team) = config
+            .teams
+            .iter()
+            .find(|t| crate::utils::constant_time_eq(&t.api_key, &api_key))
+        {
             // Paused team: reject before any upstream work happens.
             if team.is_paused() {
                 tracing::warn!("Auth Failed: Team '{}' is paused (enabled=false)", team.id);

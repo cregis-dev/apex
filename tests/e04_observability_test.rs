@@ -64,6 +64,7 @@ async fn test_observability_metrics() {
         policy: apex::config::TeamPolicy {
             allowed_routers: vec!["test_router".to_string()],
             allowed_models: None,
+            limit_policy: None,
             rate_limit: None,
         },
         group: None,

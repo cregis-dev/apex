@@ -420,6 +420,13 @@ mod tests {
             cache_write_tokens: 0,
             req_hash: hash.map(|h| h.to_string()),
             session_key: None,
+            is_stream: false,
+            ttft_ms: None,
+            total_latency_ms: None,
+            upstream_model: None,
+            protocol: None,
+            endpoint: None,
+            attempt_count: 1,
         }
     }
 

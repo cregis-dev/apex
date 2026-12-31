@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router'
 import Topbar from '../components/Topbar.tsx'
 import Icon from '../components/Icon.tsx'
+import PageHeader from '../components/PageHeader.tsx'
+import SegmentedControl from '../components/SegmentedControl.tsx'
 import { streamLogs } from '../lib/api.ts'
 import type { LogEntry } from '../lib/types.ts'
 
@@ -29,9 +32,10 @@ function fmtTime(ts: string) {
 }
 
 export default function LogsPage() {
+  const [searchParams] = useSearchParams()
   const [lines, setLines] = useState<LogEntry[]>([])
   const [level, setLevel] = useState('')
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
   const [running, setRunning] = useState(true)
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -156,16 +160,15 @@ export default function LogsPage() {
         onChange={(e) => setQuery(e.target.value)}
         style={{ height: 28, fontSize: 12, width: 180 }}
       />
-      <select
-        className="select btn-sm"
+      <SegmentedControl
+        ariaLabel="Minimum log level"
         value={level}
-        onChange={(e) => setLevel(e.target.value)}
-        style={{ height: 28, fontSize: 12 }}
-        title="Minimum severity"
-      >
-        <option value="">All levels</option>
-        {LEVELS.map((l) => <option key={l} value={l}>{l} and above</option>)}
-      </select>
+        onChange={setLevel}
+        options={[
+          { value: '', label: 'All' },
+          ...LEVELS.map((l) => ({ value: l, label: l })),
+        ]}
+      />
       <button className="btn btn-sm" onClick={() => { setLines([]); paused.current = [] }} title="Clear the view">
         <Icon name="trash" size={13} /> Clear
       </button>
@@ -183,15 +186,15 @@ export default function LogsPage() {
     <>
       <Topbar breadcrumbs={[{ label: 'Operate' }, { label: 'Logs' }]} actions={actions} />
       <div className="page-pad">
-        <div className="page-head">
-          <h1 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            Logs {statusPill}
-          </h1>
-          <p className="page-sub">
-            Live gateway logs, the same stream as <code>apex logs</code>. Verbosity follows{' '}
-            <code>logging.level</code> — raise it in Settings to see DEBUG lines.
-          </p>
-        </div>
+        <PageHeader
+          title={<>Logs {statusPill}</>}
+          subtitle={
+            <>
+              Live gateway logs, the same stream as <code>apex logs</code>. Verbosity follows{' '}
+              <code>logging.level</code> — raise it in Settings to see DEBUG lines.
+            </>
+          }
+        />
 
         {error && (
           <div className="card" style={{ padding: '10px 14px', marginBottom: 12, color: 'var(--err)', fontSize: 13 }}>
@@ -204,13 +207,14 @@ export default function LogsPage() {
           onScroll={onScroll}
           className="card"
           style={{
-            background: 'var(--ink)',
+            background: 'var(--code-bg)',
+            color: 'var(--code-fg)',
             padding: '10px 14px',
-            height: 'calc(100vh - 260px)',
+            height: 'calc(100vh - 256px)',
             overflow: 'auto',
             fontFamily: 'var(--font-mono)',
             fontSize: 12,
-            lineHeight: 1.6,
+            lineHeight: 1.65,
           }}
         >
           {visible.length === 0 ? (
@@ -220,17 +224,17 @@ export default function LogsPage() {
           ) : (
             visible.map((l) => (
               <div key={l.seq} style={{ display: 'flex', gap: 8, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                <span style={{ color: 'oklch(0.58 0.01 60)', flexShrink: 0 }}>{fmtTime(l.timestamp)}</span>
-                <span style={{ color: LEVEL_COLOR[l.level] ?? 'var(--muted)', flexShrink: 0, width: 44 }}>
+                <span style={{ color: 'var(--muted)', flexShrink: 0 }}>{fmtTime(l.timestamp)}</span>
+                <span style={{ color: LEVEL_COLOR[l.level] ?? 'var(--muted)', flexShrink: 0, width: 44, fontWeight: 500 }}>
                   {l.level}
                 </span>
                 {l.request_id && (
-                  <span style={{ color: 'var(--warn)', flexShrink: 0 }} title={`request_id ${l.request_id}`}>
+                  <span style={{ color: 'var(--warn-ink)', flexShrink: 0 }} title={`request_id ${l.request_id}`}>
                     {l.request_id.slice(0, 8)}
                   </span>
                 )}
-                <span style={{ color: 'oklch(0.72 0.09 220)', flexShrink: 0 }}>{l.target}</span>
-                <span style={{ color: '#e8e0d8' }}>{l.message}</span>
+                <span style={{ color: 'var(--info)', flexShrink: 0 }}>{l.target}</span>
+                <span style={{ color: 'var(--code-fg)' }}>{l.message}</span>
               </div>
             ))
           )}
