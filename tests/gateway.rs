@@ -445,7 +445,22 @@ async fn admin_channel_model_map_round_trips() {
         }
     };
 
-    // Create with a mapping — the create response echoes it back.
+    // Create without models is rejected.
+    let (status, bad) = send(
+        "POST",
+        "/admin/channels",
+        Some(json!({
+            "name": "mm",
+            "provider_type": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "api_key": "sk-mm",
+            "model_map": { "claude-sonnet-4": "MiniMax-M2" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    // Create with a mapping and models — the create response echoes it back.
     let (status, created) = send(
         "POST",
         "/admin/channels",
@@ -454,6 +469,7 @@ async fn admin_channel_model_map_round_trips() {
             "provider_type": "minimax",
             "base_url": "https://api.minimax.io/v1",
             "api_key": "sk-mm",
+            "models": ["claude-sonnet-4"],
             "model_map": { "claude-sonnet-4": "MiniMax-M2" },
         })),
     )
@@ -970,13 +986,166 @@ async fn channel_test_and_channel_create_block_cloud_metadata_ssrf() {
                 "name": "evil-imds",
                 "provider_type": "openai",
                 "base_url": "http://metadata.google.internal/computeMetadata/v1",
-                "api_key": "sk-test"
+                "api_key": "sk-test",
+                "models": ["gpt-4o"]
             })
             .to_string(),
         ))
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_test_pure_anthropic_probes_messages_only() {
+    let (upstream, seen) = spawn_probe_upstream(StatusCode::OK, r#"{"id":"msg_1"}"#).await;
+    let app = build_app(build_state(admin_config()).unwrap());
+
+    // Without anthropic_base_url: only probes /v1/messages.
+    let (status, body) = post_channel_test(
+        app.clone(),
+        json!({
+            "provider_type": "anthropic",
+            "base_url": base_url(upstream),
+            "api_key": "sk-ant-test",
+            "model": "claude-sonnet-4",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{body}");
+    assert_eq!(results[0]["protocol"], "anthropic");
+    assert_eq!(results[0]["outcome"], "ok", "{body}");
+
+    // With anthropic_base_url matching the built-in `anthropic` template in
+    // providers.json: must STILL only probe /v1/messages (never /v1/chat/completions).
+    let (status, body) = post_channel_test(
+        app,
+        json!({
+            "provider_type": "anthropic",
+            "base_url": format!("{}/v1", base_url(upstream)),
+            "anthropic_base_url": format!("{}/v1", base_url(upstream)),
+            "api_key": "sk-ant-test",
+            "model": "claude-sonnet-4",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{body}");
+    assert_eq!(results[0]["protocol"], "anthropic");
+    assert_eq!(results[0]["outcome"], "ok", "{body}");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|r| r["path"] == "/v1/messages"), "{seen:?}");
+    assert!(
+        seen.iter().all(|r| r["x_api_key"] == "sk-ant-test"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_endpoints_are_deterministic_and_exempt_from_rate_limit() {
+    let mut config = base_config();
+    std::sync::Arc::make_mut(&mut config.channels).push(Channel {
+        name: "c1".to_string(),
+        provider_type: ProviderType::Openai,
+        base_url: "https://api.example.com/v1".to_string(),
+        api_key: "sk-c1".to_string(),
+        anthropic_base_url: None,
+        headers: None,
+        model_map: Some(std::collections::HashMap::from([(
+            "claude-sonnet-4".to_string(),
+            "MiniMax-M2".to_string(),
+        )])),
+        models: Some(vec![
+            "openai/gpt-4o".to_string(),
+            "claude-sonnet-4".to_string(),
+        ]),
+        timeouts: None,
+        pricing: None,
+    });
+    std::sync::Arc::make_mut(&mut config.routers).push(apex::config::Router {
+        name: "r1".to_string(),
+        rules: vec![RouterRule {
+            session_affinity: false,
+            match_spec: MatchSpec {
+                models: vec!["*".to_string()],
+            },
+            channels: vec![TargetChannel {
+                name: "c1".to_string(),
+                weight: 1,
+            }],
+            strategy: "priority".to_string(),
+        }],
+        channels: vec![],
+        strategy: "priority".to_string(),
+        metadata: None,
+        fallback_channels: vec![],
+    });
+    std::sync::Arc::make_mut(&mut config.teams).push(Team {
+        id: "rl-team".to_string(),
+        api_key: "sk-rl-team".to_string(),
+        policy: TeamPolicy {
+            allowed_routers: vec!["r1".to_string()],
+            allowed_models: None,
+            limit_policy: None,
+            rate_limit: Some(apex::config::TeamRateLimit {
+                rpm: Some(1),
+                ..Default::default()
+            }),
+        },
+        group: None,
+        enabled: None,
+    });
+    let state = build_state(config).unwrap();
+    let app = build_app(state);
+
+    // Exhaust the team's 1 RPM limit via a normal request.
+    let exhaust = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("Authorization", "Bearer sk-rl-team")
+        .body(Body::from(
+            json!({ "model": "openai/gpt-4o", "messages": [] }).to_string(),
+        ))
+        .unwrap();
+    let _ = app.clone().oneshot(exhaust).await.unwrap();
+
+    // Even with RPM exhausted, GET /models, GET /v1/models, and GET /v1/models/*id return 200.
+    for path in [
+        "/models",
+        "/v1/models",
+        "/models/openai/gpt-4o",
+        "/v1/models/openai/gpt-4o",
+    ] {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("Authorization", "Bearer sk-rl-team")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let (status, text) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "path={path} body={text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if path.ends_with("/models") {
+            let ids: Vec<&str> = body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, vec!["claude-sonnet-4", "openai/gpt-4o"]);
+        } else {
+            assert_eq!(body["id"], "openai/gpt-4o");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

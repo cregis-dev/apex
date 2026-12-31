@@ -52,7 +52,9 @@ use dashboard::{
 };
 pub(crate) use errors::protocol_error_response;
 pub(crate) use gemini_route::validate_gemini_native_route;
-use proxy::{handle_anthropic, handle_gemini_native, handle_models, handle_openai};
+use proxy::{
+    handle_anthropic, handle_gemini_native, handle_model_get, handle_models, handle_openai,
+};
 
 use crate::config::Config;
 use crate::database::Database;
@@ -403,6 +405,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/v1/completions", post(handle_openai))
         .route("/v1/embeddings", post(handle_openai))
         .route("/v1/models", get(handle_models))
+        .route("/v1/models/*model_id", get(handle_model_get))
         .route("/v1/messages", post(handle_anthropic))
         .route("/v1/responses", post(handle_openai))
         // Compatibility routes (no /v1 prefix)
@@ -410,6 +413,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/completions", post(handle_openai))
         .route("/embeddings", post(handle_openai))
         .route("/models", get(handle_models))
+        .route("/models/*model_id", get(handle_model_get))
         .route("/messages", post(handle_anthropic))
         .route("/responses", post(handle_openai))
         .layer(axum::middleware::from_fn_with_state(

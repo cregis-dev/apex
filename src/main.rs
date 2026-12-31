@@ -144,6 +144,7 @@ fn channel_public_json(channel: &Channel) -> Value {
         "has_api_key": !channel.api_key.is_empty(),
         "headers": channel.headers,
         "model_map": channel.model_map,
+        "models": channel.models,
         "timeouts": channel.timeouts,
     })
 }
@@ -663,6 +664,8 @@ struct ChannelAddArgs {
     headers: Vec<String>,
     #[arg(long = "model-map")]
     model_map: Vec<String>,
+    #[arg(long = "model", value_delimiter = ',')]
+    models: Vec<String>,
     #[arg(long)]
     connect_ms: Option<u64>,
     #[arg(long)]
@@ -689,6 +692,8 @@ struct ChannelUpdateArgs {
     headers: Vec<String>,
     #[arg(long = "model-map")]
     model_map: Vec<String>,
+    #[arg(long = "model", value_delimiter = ',')]
+    models: Vec<String>,
     #[arg(long)]
     clear_headers: bool,
     #[arg(long)]
@@ -1484,6 +1489,34 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 args.response_ms,
             );
 
+            let models = {
+                let mut seen = std::collections::HashSet::new();
+                let cleaned: Vec<String> = args
+                    .models
+                    .iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty() && seen.insert(m.clone()))
+                    .collect();
+                if let Some(bad) = cleaned
+                    .iter()
+                    .find(|m| m.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')))
+                {
+                    let err = anyhow::anyhow!(
+                        "model id '{}' must be a concrete model id, not a glob pattern",
+                        bad
+                    );
+                    if args.json {
+                        exit_with_json_error("channel", "add", &err);
+                    }
+                    return Err(err);
+                }
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            };
+
             let channel = Channel {
                 name: args.name.clone(),
                 provider_type: provider,
@@ -1492,7 +1525,7 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 anthropic_base_url,
                 headers,
                 model_map,
-                models: None,
+                models,
                 timeouts,
                 pricing: None,
             };
@@ -1612,6 +1645,37 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                     parse_optional_map(&args.model_map),
                 )?;
             }
+            if !args.models.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let cleaned: Vec<String> = args
+                    .models
+                    .iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty() && seen.insert(m.clone()))
+                    .collect();
+                if cleaned.is_empty() {
+                    let err =
+                        anyhow::anyhow!("--model must contain at least one non-empty model id");
+                    if args.json {
+                        exit_with_json_error("channel", "update", &err);
+                    }
+                    return Err(err);
+                }
+                if let Some(bad) = cleaned
+                    .iter()
+                    .find(|m| m.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')))
+                {
+                    let err = anyhow::anyhow!(
+                        "model id '{}' must be a concrete model id, not a glob pattern",
+                        bad
+                    );
+                    if args.json {
+                        exit_with_json_error("channel", "update", &err);
+                    }
+                    return Err(err);
+                }
+                channel.models = Some(cleaned);
+            }
             if args.clear_timeouts {
                 channel.timeouts = None;
             } else if args.connect_ms.is_some()
@@ -1719,6 +1783,9 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
 
                 if let Some(headers) = &channel.headers {
                     println!("  Headers:            {:?}", headers);
+                }
+                if let Some(models) = &channel.models {
+                    println!("  Models:             {:?}", models);
                 }
                 if let Some(models) = &channel.model_map {
                     println!("  Model Map:          {:?}", models);
