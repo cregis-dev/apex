@@ -1,6 +1,6 @@
 //! Protocol entry points. Each one resolves the route kind and hands off to
-//! the shared request pipeline; `/v1/models` is the exception, answering from
-//! config and usage history rather than proxying upstream.
+//! the shared request pipeline; `/v1/models` is the exception, answering
+//! deterministically from config rather than proxying upstream.
 
 use std::sync::Arc;
 
@@ -9,9 +9,11 @@ use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use serde_json::json;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::config::Config;
+use glob::{MatchOptions, Pattern};
+
+use crate::config::{Channel, Config, Router, RouterRule, TargetChannel, Team};
 use crate::middleware::auth::TeamContext;
 use crate::middleware::compliance::OriginalModelName;
 use crate::providers::RouteKind;
@@ -71,11 +73,11 @@ pub(super) async fn handle_gemini_native(
     process_request(state, req, RouteKind::GeminiNative, None, None).await
 }
 
-/// `GET /v1/models` (and `/models`). Returns the list of concrete model ids
-/// the *team* associated with the inbound API key is allowed to call, in
-/// OpenAI's list-models format. Admin / global keys are intentionally
-/// rejected here — this endpoint exists to bootstrap end-user clients, not
-/// to power admin tooling.
+/// `GET /v1/models` (and `/models`). Returns the deterministic list of concrete
+/// model ids authorized for the calling *team* across its allowed routers and
+/// channels, in OpenAI's list-models format. Admin / global keys are
+/// intentionally rejected here — this endpoint exists to bootstrap end-user
+/// clients, not to power admin tooling.
 pub(super) async fn handle_models(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -95,86 +97,7 @@ pub(super) async fn handle_models(
         return error_response(StatusCode::UNAUTHORIZED, "Team not found");
     };
 
-    // -- 1. Collect candidate model ids ------------------------------------
-    // Anything that is a literal model name in the rules of a router this
-    // team is allowed to use, plus explicit `models` configured on channels
-    // referenced by those routers. Glob patterns like "*" / "deepseek-*" are
-    // skipped because OpenAI's list-models payload requires concrete ids.
-    let mut candidates: BTreeSet<String> = BTreeSet::new();
-    let mut referenced_channels: BTreeSet<String> = BTreeSet::new();
-    for router_name in &team.policy.allowed_routers {
-        let Some(router) = config.routers.iter().find(|r| &r.name == router_name) else {
-            continue;
-        };
-        for rule in &router.rules {
-            for pattern in &rule.match_spec.models {
-                if !is_glob_pattern(pattern) {
-                    candidates.insert(pattern.clone());
-                }
-            }
-            for target in &rule.channels {
-                referenced_channels.insert(target.name.clone());
-            }
-        }
-        for target in &router.channels {
-            referenced_channels.insert(target.name.clone());
-        }
-        for name in &router.fallback_channels {
-            referenced_channels.insert(name.clone());
-        }
-    }
-    for ch_name in referenced_channels {
-        if let Some(ch) = config.channels.iter().find(|c| c.name == ch_name)
-            && let Some(models) = &ch.models
-        {
-            for model in models {
-                let model = model.trim();
-                if !model.is_empty() && !is_glob_pattern(model) {
-                    candidates.insert(model.to_string());
-                }
-            }
-        }
-    }
-
-    // Augment with concrete model ids actually observed in the usage log for
-    // this team. This covers the common case where the only router rule is
-    // a glob (e.g. `deepseek-*`) — without history the team would otherwise
-    // see an empty list.
-    if let Ok(history) = state.database.distinct_models_for_team(&team_id) {
-        candidates.extend(history);
-    }
-
-    // -- 2. Filter by team policy + verify a router can actually route it --
-    let mut entries: Vec<serde_json::Value> = Vec::with_capacity(candidates.len());
-    for model in candidates {
-        if !team.policy.is_model_allowed(&model) {
-            continue;
-        }
-
-        let Some((router_name, channel_name)) =
-            resolve_model_to_router_channel(&config, &team.policy.allowed_routers, &model, &state)
-        else {
-            continue;
-        };
-
-        let owned_by = config
-            .channels
-            .iter()
-            .find(|c| c.name == channel_name)
-            .map(|c| format!("{:?}", c.provider_type).to_lowercase())
-            .unwrap_or_else(|| "apex".to_string());
-
-        entries.push(json!({
-            "id": model,
-            "object": "model",
-            "created": 0,
-            "owned_by": owned_by,
-            "apex": {
-                "router": router_name,
-                "channel": channel_name,
-            }
-        }));
-    }
+    let entries = resolve_authorized_models(&config, team);
 
     Response::builder()
         .status(StatusCode::OK)
@@ -189,31 +112,299 @@ pub(super) async fn handle_models(
         .unwrap()
 }
 
+/// `GET /v1/models/*model_id` (and `/models/*model_id`). Returns the single
+/// model object if authorized for the calling team, or 404 otherwise.
+pub(super) async fn handle_model_get(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(model_id): axum::extract::Path<String>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let team_id = match req.extensions().get::<TeamContext>() {
+        Some(ctx) => ctx.team_id.clone(),
+        None => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "Team API Key required: /v1/models only resolves models for a specific team",
+            );
+        }
+    };
+
+    let config = state.config.read().unwrap().clone();
+    let Some(team) = config.teams.iter().find(|t| t.id == team_id) else {
+        return error_response(StatusCode::UNAUTHORIZED, "Team not found");
+    };
+
+    let entries = resolve_authorized_models(&config, team);
+    let found = entries
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(model_id.as_str()))
+        .or_else(|| {
+            entries.iter().find(|entry| {
+                entry["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&model_id))
+            })
+        });
+
+    match found {
+        Some(entry) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(entry.to_string()))
+            .unwrap(),
+        None => error_response(StatusCode::NOT_FOUND, "Model not found"),
+    }
+}
+
+/// Precomputed model lookup index for one channel, built once per
+/// `resolve_authorized_models` call to avoid O(M²·C) allocations.
+struct ChannelModelIndex {
+    /// True only when `channel.models` contains at least one concrete non-glob
+    /// entry. `model_map` alone does not disable legacy passthrough semantics.
+    has_explicit_models: bool,
+    /// Trimmed, non-empty, non-glob exposed model IDs (`models` plus `model_map` keys).
+    exposed: Vec<String>,
+    /// Lowercased lookup set matching `exposed`.
+    exposed_lower: HashSet<String>,
+}
+
+impl ChannelModelIndex {
+    fn build(ch: &Channel) -> Self {
+        let mut seen = HashSet::new();
+        let mut exposed = Vec::new();
+        let mut exposed_lower = HashSet::new();
+        let mut has_explicit_models = false;
+
+        if let Some(models) = &ch.models {
+            for m in models {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && !is_glob_pattern(trimmed) {
+                    has_explicit_models = true;
+                    if seen.insert(trimmed.to_string()) {
+                        exposed_lower.insert(trimmed.to_ascii_lowercase());
+                        exposed.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(map) = &ch.model_map {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for k in keys {
+                let trimmed = k.trim();
+                if !trimmed.is_empty()
+                    && !is_glob_pattern(trimmed)
+                    && seen.insert(trimmed.to_string())
+                {
+                    exposed_lower.insert(trimmed.to_ascii_lowercase());
+                    exposed.push(trimmed.to_string());
+                }
+            }
+        }
+
+        Self {
+            has_explicit_models,
+            exposed,
+            exposed_lower,
+        }
+    }
+
+    fn supports(&self, model_lower: &str) -> bool {
+        if !self.has_explicit_models {
+            // Legacy channel without declared `models` accepts passthrough models.
+            return true;
+        }
+        self.exposed_lower.contains(model_lower)
+    }
+}
+
+/// Pure, deterministic computation of all concrete model ids authorized for
+/// `team`, derived exclusively from config (router rules + channel `models` /
+/// `model_map` keys + team policy). Never reads mutable usage history or
+/// random load-balancer state.
+fn resolve_authorized_models(config: &Config, team: &Team) -> Vec<serde_json::Value> {
+    let channel_by_name: HashMap<&str, (&Channel, ChannelModelIndex)> = config
+        .channels
+        .iter()
+        .map(|ch| (ch.name.as_str(), (ch, ChannelModelIndex::build(ch))))
+        .collect();
+
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for router_name in &team.policy.allowed_routers {
+        let Some(router) = config.routers.iter().find(|r| &r.name == router_name) else {
+            continue;
+        };
+        if !router.rules.is_empty() {
+            for rule in &router.rules {
+                let active = active_rule_channels(&rule.channels, &rule.strategy);
+                let mut has_legacy_channel = false;
+                for target in active {
+                    let Some((_, index)) = channel_by_name.get(target.name.as_str()) else {
+                        continue;
+                    };
+                    for m in &index.exposed {
+                        if rule_matches_model(rule, m) {
+                            candidates.insert(m.clone());
+                        }
+                    }
+                    if !index.has_explicit_models {
+                        has_legacy_channel = true;
+                    }
+                }
+                if has_legacy_channel {
+                    for pattern in &rule.match_spec.models {
+                        let trimmed = pattern.trim();
+                        if !trimmed.is_empty() && !is_glob_pattern(trimmed) {
+                            candidates.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        } else if !router.channels.is_empty() {
+            for target in active_rule_channels(&router.channels, &router.strategy) {
+                let Some((_, index)) = channel_by_name.get(target.name.as_str()) else {
+                    continue;
+                };
+                for m in &index.exposed {
+                    candidates.insert(m.clone());
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<serde_json::Value> = Vec::with_capacity(candidates.len());
+    for model in candidates {
+        if !team.policy.is_model_allowed(&model) {
+            continue;
+        }
+
+        let mut matched: Option<(&Router, Vec<&TargetChannel>, &str)> = None;
+        for router_name in &team.policy.allowed_routers {
+            let Some(router) = config.routers.iter().find(|r| &r.name == router_name) else {
+                continue;
+            };
+            if let Some((targets, strategy)) = first_matching_rule(router, &model) {
+                matched = Some((router, targets, strategy));
+                break;
+            }
+        }
+        let Some((router, targets, strategy)) = matched else {
+            continue;
+        };
+
+        let model_lower = model.to_ascii_lowercase();
+        let mut seen_channels: HashSet<&str> = HashSet::new();
+        let mut supporting: Vec<(&TargetChannel, &Channel)> = Vec::new();
+        for target in targets {
+            let Some((ch, index)) = channel_by_name.get(target.name.as_str()) else {
+                continue;
+            };
+            if index.supports(&model_lower) && seen_channels.insert(ch.name.as_str()) {
+                supporting.push((target, *ch));
+            }
+        }
+        if supporting.is_empty() {
+            continue;
+        }
+
+        let primary = if matches!(strategy, "priority" | "random") {
+            supporting[0].1
+        } else {
+            // Mirrors `order_channels`: `round_robin` (and unknown strategies)
+            // pick by weight; deterministically select the first max-weight channel.
+            let mut best = supporting[0];
+            for item in supporting.iter().skip(1) {
+                if item.0.weight > best.0.weight {
+                    best = *item;
+                }
+            }
+            best.1
+        };
+
+        let owned_by = format!("{:?}", primary.provider_type).to_lowercase();
+        let channel_names: Vec<&str> = supporting.iter().map(|(_, c)| c.name.as_str()).collect();
+
+        entries.push(json!({
+            "id": model,
+            "object": "model",
+            "created": 0,
+            "owned_by": owned_by,
+            "apex": {
+                "router": router.name,
+                "channel": primary.name,
+                "channels": channel_names,
+            }
+        }));
+    }
+
+    entries
+}
+
+/// Mirrors `order_channels` in `router_selector.rs`:
+/// - `priority` / `random` ignore weights and keep all channels in config order.
+/// - `round_robin` (and fallback `_`) exclude 0-weight targets unless every
+///   target in the rule has weight 0.
+fn active_rule_channels<'a>(
+    channels: &'a [TargetChannel],
+    strategy: &str,
+) -> Vec<&'a TargetChannel> {
+    if matches!(strategy, "priority" | "random") {
+        return channels.iter().collect();
+    }
+    let positive: Vec<&TargetChannel> = channels.iter().filter(|c| c.weight > 0).collect();
+    if !positive.is_empty() {
+        positive
+    } else {
+        channels.iter().collect()
+    }
+}
+
+fn rule_matches_model(rule: &RouterRule, model: &str) -> bool {
+    rule.match_spec.models.iter().any(|pattern_str| {
+        pattern_str.eq_ignore_ascii_case(model)
+            || Pattern::new(pattern_str).is_ok_and(|pattern| {
+                pattern.matches_with(
+                    model,
+                    MatchOptions {
+                        case_sensitive: false,
+                        require_literal_separator: false,
+                        require_literal_leading_dot: false,
+                    },
+                )
+            })
+    })
+}
+
+fn first_matching_rule<'a>(
+    router: &'a Router,
+    model: &str,
+) -> Option<(Vec<&'a TargetChannel>, &'a str)> {
+    if !router.rules.is_empty() {
+        router
+            .rules
+            .iter()
+            .find(|rule| rule_matches_model(rule, model))
+            .map(|rule| {
+                (
+                    active_rule_channels(&rule.channels, &rule.strategy),
+                    rule.strategy.as_str(),
+                )
+            })
+    } else if !router.channels.is_empty() {
+        Some((
+            active_rule_channels(&router.channels, &router.strategy),
+            router.strategy.as_str(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// A pattern is "glob-like" if it contains any of the meta-characters glob
 /// would interpret. Bare literal model ids (which is what OpenAI's list
 /// endpoint must return) contain none of these.
 fn is_glob_pattern(pattern: &str) -> bool {
     pattern.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
-}
-
-/// Try each of the team's allowed routers; if one can route the given model
-/// to a concrete channel, return `(router_name, channel_name)`. We avoid
-/// returning models the gateway would actually 404 on.
-fn resolve_model_to_router_channel(
-    config: &Config,
-    allowed_routers: &[String],
-    model: &str,
-    state: &AppState,
-) -> Option<(String, String)> {
-    for router_name in allowed_routers {
-        let Some(router) = config.routers.iter().find(|r| &r.name == router_name) else {
-            continue;
-        };
-        if let Some(channel) = state.selector.select_channel(router, model) {
-            return Some((router.name.clone(), channel));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -598,15 +789,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_models_includes_history_distinct_models() {
+    async fn handle_models_ignores_usage_history_for_stability() {
         let (state, _dir) = build_models_state(vec![rule_matching(&["*"])], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            Arc::make_mut(&mut cfg.channels)[0].models = Some(vec!["gpt-4o".to_string()]);
+        }
         state.database.log_usage(
             Some("req-1"),
             "test-team",
             "test-router",
             Some("*"),
             "test-channel",
-            "gpt-4o-mini", // observed in traffic
+            "stale-history-model",
             10,
             5,
             Some(120.0),
@@ -633,9 +828,331 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let ids = ids_in(&body);
-        // log_usage lower-cases the model name; the canonical OpenAI id is
-        // whatever the gateway has actually seen, so that's what we return.
-        assert!(ids.contains(&"gpt-4o-mini".to_string()));
+        assert_eq!(ids, vec!["gpt-4o".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handle_models_returns_union_of_authorized_channels_deterministically() {
+        let (state, _dir) = build_models_state(vec![], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            let channels = Arc::make_mut(&mut cfg.channels);
+            channels[0].models = Some(vec!["gpt-4o".to_string(), "shared-model".to_string()]);
+            channels.push(Channel {
+                name: "ch-b".to_string(),
+                provider_type: ProviderType::Anthropic,
+                base_url: "https://api.anthropic.com".to_string(),
+                api_key: "k-b".to_string(),
+                anthropic_base_url: None,
+                headers: None,
+                model_map: None,
+                models: Some(vec![
+                    "claude-sonnet-4".to_string(),
+                    "shared-model".to_string(),
+                ]),
+                timeouts: None,
+                pricing: None,
+            });
+            Arc::make_mut(&mut cfg.routers)[0].rules = vec![crate::config::RouterRule {
+                session_affinity: false,
+                match_spec: crate::config::MatchSpec {
+                    models: vec!["*".to_string()],
+                },
+                channels: vec![
+                    crate::config::TargetChannel {
+                        name: "test-channel".to_string(),
+                        weight: 1,
+                    },
+                    crate::config::TargetChannel {
+                        name: "ch-b".to_string(),
+                        weight: 5,
+                    },
+                ],
+                strategy: "round_robin".to_string(),
+            }];
+        }
+
+        let ctx = TeamContext {
+            team_id: "test-team".to_string(),
+        };
+        let (status, first) = fetch_models(state.clone(), Some(ctx.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            ids_in(&first),
+            vec!["claude-sonnet-4", "gpt-4o", "shared-model"]
+        );
+        let shared = first["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "shared-model")
+            .unwrap();
+        // Higher weight channel wins deterministically under round_robin.
+        assert_eq!(shared["apex"]["channel"], "ch-b");
+        assert_eq!(shared["owned_by"], "anthropic");
+        assert_eq!(shared["apex"]["channels"], json!(["test-channel", "ch-b"]));
+
+        for _ in 0..20 {
+            let (s, body) = fetch_models(state.clone(), Some(ctx.clone())).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(body, first);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_models_includes_model_map_aliases_without_leaking_unexposed_upstream_ids() {
+        let (state, _dir) = build_models_state(vec![rule_matching(&["*"])], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            let ch = &mut Arc::make_mut(&mut cfg.channels)[0];
+            ch.models = Some(vec!["claude-sonnet-4".to_string()]);
+            ch.model_map = Some(std::collections::HashMap::from([(
+                "claude-sonnet-4".to_string(),
+                "MiniMax-M2".to_string(),
+            )]));
+        }
+
+        let (status, body) = fetch_models(
+            state,
+            Some(TeamContext {
+                team_id: "test-team".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids_in(&body), vec!["claude-sonnet-4".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handle_models_excludes_zero_weight_channels_when_active_channels_exist() {
+        let (state, _dir) = build_models_state(vec![], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            let channels = Arc::make_mut(&mut cfg.channels);
+            channels[0].models = Some(vec!["active-model".to_string()]);
+            channels.push(Channel {
+                name: "ch-zero".to_string(),
+                provider_type: ProviderType::Openai,
+                base_url: "https://example.com/v1".to_string(),
+                api_key: "k".to_string(),
+                anthropic_base_url: None,
+                headers: None,
+                model_map: None,
+                models: Some(vec!["disabled-model".to_string()]),
+                timeouts: None,
+                pricing: None,
+            });
+            Arc::make_mut(&mut cfg.routers)[0].rules = vec![crate::config::RouterRule {
+                session_affinity: false,
+                match_spec: crate::config::MatchSpec {
+                    models: vec!["*".to_string()],
+                },
+                channels: vec![
+                    crate::config::TargetChannel {
+                        name: "test-channel".to_string(),
+                        weight: 2,
+                    },
+                    crate::config::TargetChannel {
+                        name: "ch-zero".to_string(),
+                        weight: 0,
+                    },
+                ],
+                strategy: "round_robin".to_string(),
+            }];
+        }
+
+        let (status, body) = fetch_models(
+            state,
+            Some(TeamContext {
+                team_id: "test-team".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids_in(&body), vec!["active-model".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn handle_models_excludes_models_unsupported_by_matched_rule_channel() {
+        let (state, _dir) = build_models_state(vec![], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            let channels = Arc::make_mut(&mut cfg.channels);
+            channels[0].models = Some(vec!["claude-3".to_string(), "gpt-4o".to_string()]);
+            channels.push(Channel {
+                name: "ch-b".to_string(),
+                provider_type: ProviderType::Deepseek,
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "k".to_string(),
+                anthropic_base_url: None,
+                headers: None,
+                model_map: None,
+                models: Some(vec!["deepseek-chat".to_string()]),
+                timeouts: None,
+                pricing: None,
+            });
+            Arc::make_mut(&mut cfg.routers)[0].rules = vec![
+                crate::config::RouterRule {
+                    session_affinity: false,
+                    match_spec: crate::config::MatchSpec {
+                        models: vec!["claude-*".to_string()],
+                    },
+                    channels: vec![crate::config::TargetChannel {
+                        name: "test-channel".to_string(),
+                        weight: 1,
+                    }],
+                    strategy: "priority".to_string(),
+                },
+                crate::config::RouterRule {
+                    session_affinity: false,
+                    match_spec: crate::config::MatchSpec {
+                        models: vec!["*".to_string()],
+                    },
+                    channels: vec![crate::config::TargetChannel {
+                        name: "ch-b".to_string(),
+                        weight: 1,
+                    }],
+                    strategy: "priority".to_string(),
+                },
+            ];
+        }
+
+        let (status, body) = fetch_models(
+            state,
+            Some(TeamContext {
+                team_id: "test-team".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids_in(&body), vec!["claude-3", "deepseek-chat"]);
+    }
+
+    #[tokio::test]
+    async fn handle_model_get_returns_single_authorized_model_and_404_otherwise() {
+        let (state, _dir) = build_models_state(vec![rule_matching(&["*"])], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            Arc::make_mut(&mut cfg.channels)[0].models = Some(vec!["openai/gpt-4o".to_string()]);
+        }
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models/openai/gpt-4o")
+            .extension(TeamContext {
+                team_id: "test-team".to_string(),
+            })
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_model_get(
+            State(state.clone()),
+            axum::extract::Path("openai/gpt-4o".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["id"], "openai/gpt-4o");
+        assert_eq!(body["apex"]["channels"], json!(["test-channel"]));
+
+        let missing_req = Request::builder()
+            .method("GET")
+            .uri("/v1/models/does-not-exist")
+            .extension(TeamContext {
+                team_id: "test-team".to_string(),
+            })
+            .body(Body::empty())
+            .unwrap();
+        let resp = handle_model_get(
+            State(state),
+            axum::extract::Path("does-not-exist".to_string()),
+            missing_req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handle_models_legacy_channel_with_model_map_preserves_literal_rules() {
+        let (state, _dir) =
+            build_models_state(vec![rule_matching(&["claude-sonnet-4", "gpt-4o"])], None);
+        {
+            let mut cfg = state.config.write().unwrap();
+            let ch = &mut Arc::make_mut(&mut cfg.channels)[0];
+            ch.models = None;
+            ch.model_map = Some(std::collections::HashMap::from([(
+                "claude-sonnet-4".to_string(),
+                "MiniMax-M2".to_string(),
+            )]));
+        }
+
+        let (status, body) = fetch_models(
+            state,
+            Some(TeamContext {
+                team_id: "test-team".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids_in(&body), vec!["claude-sonnet-4", "gpt-4o"]);
+    }
+
+    #[tokio::test]
+    async fn handle_models_priority_and_random_keep_zero_weight_channels() {
+        for strategy in ["priority", "random"] {
+            let (state, _dir) = build_models_state(vec![], None);
+            {
+                let mut cfg = state.config.write().unwrap();
+                let channels = Arc::make_mut(&mut cfg.channels);
+                channels[0].models = Some(vec!["zero-weight-model".to_string()]);
+                channels.push(Channel {
+                    name: "ch-pos".to_string(),
+                    provider_type: ProviderType::Openai,
+                    base_url: "https://example.com/v1".to_string(),
+                    api_key: "k".to_string(),
+                    anthropic_base_url: None,
+                    headers: None,
+                    model_map: None,
+                    models: Some(vec!["pos-weight-model".to_string()]),
+                    timeouts: None,
+                    pricing: None,
+                });
+                Arc::make_mut(&mut cfg.routers)[0].rules = vec![crate::config::RouterRule {
+                    session_affinity: false,
+                    match_spec: crate::config::MatchSpec {
+                        models: vec!["*".to_string()],
+                    },
+                    channels: vec![
+                        crate::config::TargetChannel {
+                            name: "test-channel".to_string(),
+                            weight: 0,
+                        },
+                        crate::config::TargetChannel {
+                            name: "ch-pos".to_string(),
+                            weight: 3,
+                        },
+                    ],
+                    strategy: strategy.to_string(),
+                }];
+            }
+
+            let (status, body) = fetch_models(
+                state,
+                Some(TeamContext {
+                    team_id: "test-team".to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "strategy={strategy}");
+            assert_eq!(
+                ids_in(&body),
+                vec!["pos-weight-model", "zero-weight-model"],
+                "strategy={strategy}"
+            );
+        }
     }
 
     #[tokio::test]

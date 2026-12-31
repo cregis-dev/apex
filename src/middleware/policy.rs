@@ -44,6 +44,17 @@ pub async fn team_policy(
     mut req: Request,
     next: Next,
 ) -> Result<Response, Response> {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        let path = req.uri().path();
+        if path == "/v1/models"
+            || path == "/models"
+            || path.starts_with("/v1/models/")
+            || path.starts_with("/models/")
+        {
+            return Ok(next.run(req).await);
+        }
+    }
+
     let team_ctx = req.extensions().get::<TeamContext>().cloned();
     let is_inference = !matches!(
         *req.method(),

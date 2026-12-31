@@ -105,7 +105,7 @@ struct UpdateChannelRequest {
     headers: Option<Option<std::collections::HashMap<String, String>>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional_str_map")]
     model_map: Option<Option<std::collections::HashMap<String, String>>>,
-    /// `Some(None)` clears the supported models list; `Some(Some(_))` sets it.
+    /// When supplied, must contain at least one concrete model ID (`null` / `[]` are rejected).
     #[serde(default, deserialize_with = "deserialize_optional_optional_str_vec")]
     models: Option<Option<Vec<String>>>,
     /// `None` leaves the pricing rule unchanged; `Some("")` clears it (untracked);
@@ -177,19 +177,74 @@ where
     }
 }
 
-/// Trim, drop blanks, deduplicate (preserving order); returns `None` when empty.
-fn normalize_models(models: Option<Vec<String>>) -> Option<Vec<String>> {
-    let list = models?;
+fn is_glob_pattern(pattern: &str) -> bool {
+    pattern.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+}
+
+/// Trim, drop blanks, deduplicate (preserving order), and enforce that at least
+/// one concrete (non-glob) model ID is configured.
+fn validate_channel_models(models: Option<Vec<String>>) -> Result<Vec<String>, Response<Body>> {
     let mut seen = std::collections::HashSet::new();
-    let cleaned: Vec<String> = list
+    let cleaned: Vec<String> = models
+        .unwrap_or_default()
         .into_iter()
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty() && seen.insert(m.clone()))
         .collect();
     if cleaned.is_empty() {
-        None
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "models must contain at least one concrete model id",
+        ));
+    }
+    if let Some(bad) = cleaned.iter().find(|m| is_glob_pattern(m)) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("model id '{bad}' must be a concrete model id, not a glob pattern"),
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// Trim keys/values, reject empty/glob keys and duplicate trimmed keys, and
+/// drop no-op identity mappings.
+fn normalize_model_map(
+    map: Option<std::collections::HashMap<String, String>>,
+) -> Result<Option<std::collections::HashMap<String, String>>, Response<Body>> {
+    let Some(map) = map else {
+        return Ok(None);
+    };
+    let mut cleaned = std::collections::HashMap::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for (k, v) in map {
+        let from = k.trim().to_string();
+        let to = v.trim().to_string();
+        if from.is_empty() || to.is_empty() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "model_map keys and values must not be empty",
+            ));
+        }
+        if is_glob_pattern(&from) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("model_map key '{from}' must be a concrete model id, not a glob pattern"),
+            ));
+        }
+        if !seen_keys.insert(from.clone()) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("model_map contains duplicate key '{from}'"),
+            ));
+        }
+        if from != to {
+            cleaned.insert(from, to);
+        }
+    }
+    if cleaned.is_empty() {
+        Ok(None)
     } else {
-        Some(cleaned)
+        Ok(Some(cleaned))
     }
 }
 
@@ -277,6 +332,15 @@ pub(crate) async fn handle_admin_create_channel(
         return error_response(StatusCode::BAD_REQUEST, "api_key must not be empty");
     }
 
+    let model_map = match normalize_model_map(payload.model_map) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let models = match validate_channel_models(payload.models) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+
     let new_channel = crate::config::Channel {
         name: name.clone(),
         provider_type: payload.provider_type,
@@ -287,8 +351,8 @@ pub(crate) async fn handle_admin_create_channel(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
         headers: payload.headers,
-        model_map: payload.model_map,
-        models: normalize_models(payload.models),
+        model_map,
+        models: Some(models),
         timeouts: None,
         pricing: payload.pricing.filter(|v| !v.is_empty()),
     };
@@ -394,10 +458,12 @@ pub(crate) async fn handle_admin_update_channel(
             channel.headers = headers;
         }
         if let Some(model_map) = payload.model_map {
-            channel.model_map = model_map;
+            channel.model_map = normalize_model_map(model_map)?;
         }
         if let Some(models) = payload.models {
-            channel.models = normalize_models(models);
+            channel.models = Some(validate_channel_models(models)?);
+        } else {
+            channel.models = Some(validate_channel_models(channel.models.clone())?);
         }
         if let Some(pricing) = payload.pricing {
             channel.pricing = if pricing.is_empty() {
@@ -541,7 +607,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["models"], json!(["gpt-4o", "o3-mini"]));
 
-        // PATCH with `models: null` clears the list.
+        // PATCH with `models: null` or `models: []` is rejected.
         let patch_clear = Request::builder()
             .method("PATCH")
             .uri("/admin/channels/openai-custom")
@@ -554,11 +620,179 @@ mod tests {
             patch_clear,
         )
         .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let patch_empty = Request::builder()
+            .method("PATCH")
+            .uri("/admin/channels/openai-custom")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(json!({"models": []}).to_string()))
+            .unwrap();
+        let resp = handle_admin_update_channel(
+            State(state.clone()),
+            axum::extract::Path("openai-custom".to_string()),
+            patch_empty,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_channel_rejects_missing_empty_or_glob_models() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = create_test_config();
+        cfg.hot_reload.config_path = path.to_string_lossy().to_string();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        crate::config::save_config(&path, &cfg).unwrap();
+        let (state, _db_dir) = state_with_config(cfg);
+
+        for models_field in [
+            None,
+            Some(json!([])),
+            Some(json!(["   ", ""])),
+            Some(json!(["gpt-*"])),
+            Some(json!(["claude-?"])),
+        ] {
+            let mut body = json!({
+                "name": "bad-ch",
+                "provider_type": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-test",
+            });
+            if let Some(m) = models_field {
+                body["models"] = m;
+            }
+            let req = Request::builder()
+                .method("POST")
+                .uri("/admin/channels")
+                .header("Authorization", "Bearer admin-key")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = handle_admin_create_channel(State(state.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_legacy_channel_requires_models() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = create_test_config();
+        cfg.hot_reload.config_path = path.to_string_lossy().to_string();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        // `test-channel` in fixture has `models: None` (legacy).
+        crate::config::save_config(&path, &cfg).unwrap();
+        let (state, _db_dir) = state_with_config(cfg);
+
+        // PATCH without models fails on legacy channel.
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/admin/channels/test-channel")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({"base_url": "https://api.openai.com/v1"}).to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_update_channel(
+            State(state.clone()),
+            axum::extract::Path("test-channel".to_string()),
+            req,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Providing concrete models allows saving.
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/admin/channels/test-channel")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(json!({"models": ["gpt-4o"]}).to_string()))
+            .unwrap();
+        let resp = handle_admin_update_channel(
+            State(state.clone()),
+            axum::extract::Path("test-channel".to_string()),
+            req,
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn model_map_drops_identity_and_rejects_empty_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = create_test_config();
+        cfg.hot_reload.config_path = path.to_string_lossy().to_string();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        crate::config::save_config(&path, &cfg).unwrap();
+        let (state, _db_dir) = state_with_config(cfg);
+
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/admin/channels")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "bad-map",
+                    "provider_type": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                    "models": ["gpt-4o"],
+                    "model_map": { " ": "gpt-4o" }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_create_channel(State(state.clone()), bad_req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        for bad_map in [
+            json!({ "gpt-*": "upstream-gpt" }),
+            json!({ "a": "u1", " a ": "u2" }),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/admin/channels")
+                .header("Authorization", "Bearer admin-key")
+                .body(Body::from(
+                    json!({
+                        "name": "bad-map-2",
+                        "provider_type": "openai",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                        "models": ["gpt-4o"],
+                        "model_map": bad_map
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = handle_admin_create_channel(State(state.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "map={bad_map}");
+        }
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channels")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "norm-map",
+                    "provider_type": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                    "models": ["gpt-4o", "alias"],
+                    "model_map": { "gpt-4o": "gpt-4o", " alias ": " upstream-id " }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_create_channel(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
         let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["models"], serde_json::Value::Null);
+        assert_eq!(body["model_map"], json!({"alias": "upstream-id"}));
     }
 }

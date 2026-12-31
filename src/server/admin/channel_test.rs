@@ -270,29 +270,45 @@ pub(crate) async fn handle_admin_channel_test(
     );
 
     let secrets = secrets_of(&channel);
-    let openai_probe = probe(
-        &state,
-        &channel,
-        &secrets,
-        RouteKind::Openai,
-        model.as_deref(),
-    );
-    let anthropic_probe = async {
-        if !test_anthropic {
-            return None;
-        }
-        Some(match model.as_deref() {
-            Some(m) => probe(&state, &channel, &secrets, RouteKind::Anthropic, Some(m)).await,
-            None => ProbeResult::skipped(
-                "anthropic",
-                "Enter a test model to check this endpoint (sends a 1-token /v1/messages request).",
-            ),
-        })
-    };
-    let (openai, anthropic) = tokio::join!(openai_probe, anthropic_probe);
+    // `AnthropicAdapter` never translates OpenAI `/v1/chat/completions`, and
+    // `providers.json` sets both `base_url` and `anthropic_base_url` for the
+    // `anthropic` template — so any `ProviderType::Anthropic` channel is
+    // Anthropic-only for model probes.
+    let is_pure_anthropic = channel.provider_type == ProviderType::Anthropic;
 
-    let mut results = vec![openai];
-    results.extend(anthropic);
+    let results = if is_pure_anthropic {
+        match model.as_deref() {
+            Some(m) => {
+                vec![probe(&state, &channel, &secrets, RouteKind::Anthropic, Some(m)).await]
+            }
+            None => vec![probe(&state, &channel, &secrets, RouteKind::Openai, None).await],
+        }
+    } else {
+        let openai_probe = probe(
+            &state,
+            &channel,
+            &secrets,
+            RouteKind::Openai,
+            model.as_deref(),
+        );
+        let anthropic_probe = async {
+            if !test_anthropic {
+                return None;
+            }
+            Some(match model.as_deref() {
+                Some(m) => probe(&state, &channel, &secrets, RouteKind::Anthropic, Some(m)).await,
+                None => ProbeResult::skipped(
+                    "anthropic",
+                    "Enter a test model to check this endpoint (sends a 1-token /v1/messages request).",
+                ),
+            })
+        };
+        let (openai, anthropic) = tokio::join!(openai_probe, anthropic_probe);
+
+        let mut results = vec![openai];
+        results.extend(anthropic);
+        results
+    };
 
     Response::builder()
         .status(StatusCode::OK)

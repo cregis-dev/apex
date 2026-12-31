@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Topbar from '../components/Topbar.tsx'
 import './ChannelsPage.css'
@@ -26,99 +26,9 @@ const PROVIDER_TYPES: ProviderType[] = [
   'jina', 'openrouter', 'zai',
 ]
 
-function EndpointLine({ label, url }: { label: string; url: string }) {
-  return (
-    <div className="channel-endpoint" title={`${label}: ${url}`}>
-      <span className="channel-endpoint-label">{label}</span>
-      <span className="channel-endpoint-url">{url}</span>
-    </div>
-  )
-}
-
-function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
-  return (
-    <div>
-      <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)', marginBottom: 6 }}>
-        {label}
-      </div>
-      {children}
-      {hint && (
-        <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>{hint}</div>
-      )}
-    </div>
-  )
-}
-
-/**
- * One `model_map` entry as edited in the form. Kept as an ordered array rather
- * than an object so rows stay put while typing (and half-filled rows survive).
- */
-interface ModelMapRow { from: string; to: string }
-
-function modelMapToRows(map: Record<string, string> | null | undefined): ModelMapRow[] {
-  return Object.entries(map ?? {}).map(([from, to]) => ({ from, to }))
-}
-
-/**
- * Drop blank/half-filled rows; later duplicates overwrite earlier ones.
- *
- * Built via `Object.fromEntries` rather than by assignment: `out[from] = to`
- * on a plain object hits the inherited accessor when `from` is `__proto__`,
- * so that row would vanish — and since the server round-trips such a key
- * fine (`JSON.parse` gives it as an own property), the rebuilt map would then
- * read as "changed to empty" and clear the channel's mapping on any save.
- */
-function rowsToModelMap(rows: ModelMapRow[]): Record<string, string> {
-  return Object.fromEntries(
-    rows
-      .map((row) => [row.from.trim(), row.to.trim()])
-      .filter(([from, to]) => from && to),
-  )
-}
-
-/** Order-insensitive equality, so reordering rows alone isn't a "change". */
-function sameModelMap(a: Record<string, string>, b: Record<string, string>): boolean {
-  const ka = Object.keys(a)
-  const kb = Object.keys(b)
-  return ka.length === kb.length && ka.every((k) => b[k] === a[k])
-}
-
-function sameStringList(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i])
-}
-
-/** Source model names typed more than once — one would silently shadow the other. */
-function duplicateSources(rows: ModelMapRow[]): string[] {
-  const seen = new Set<string>()
-  const dupes = new Set<string>()
-  for (const row of rows) {
-    const from = row.from.trim()
-    if (!from) continue
-    if (seen.has(from)) dupes.add(from)
-    seen.add(from)
-  }
-  return [...dupes]
-}
-
-/** A row with exactly one side filled in — almost certainly unfinished. */
-function hasIncompleteRow(rows: ModelMapRow[]): boolean {
-  return rows.some((r) => !!r.from.trim() !== !!r.to.trim())
-}
-
 const PROTOCOL_LABEL: Record<ChannelTestResult['protocol'], string> = {
-  // Named after the form fields they probe, not the wire protocol, since an
-  // `anthropic` provider's base URL is itself an Anthropic endpoint.
   openai: 'Base URL',
   anthropic: 'Anthropic URL',
-}
-
-/** `scheme://host:port` of a URL, or null when it doesn't parse. */
-function originOf(url: string): string | null {
-  try {
-    return new URL(url.trim()).origin
-  } catch {
-    return null
-  }
 }
 
 const OUTCOME_DOT: Record<ChannelTestResult['outcome'], string> = {
@@ -128,15 +38,221 @@ const OUTCOME_DOT: Record<ChannelTestResult['outcome'], string> = {
   skipped: 'dot-muted',
 }
 
-/** Inputs a test result depends on; a change makes earlier results stale. */
-function testSignature(form: ChannelFormState, model: string): string {
+function isGlobPattern(model: string): boolean {
+  return /[*?[\]]/.test(model)
+}
+
+function originOf(url: string): string | null {
+  try {
+    return new URL(url.trim()).origin
+  } catch {
+    return null
+  }
+}
+
+let rowUidSeq = 0
+function nextRowUid(): string {
+  rowUidSeq += 1
+  return `m-${rowUidSeq}`
+}
+
+type ModelVerificationStatus = 'fetched' | 'tested' | 'saved' | 'unverified' | 'failed'
+
+/**
+ * One unified row merging `channel.models` and `channel.model_map`:
+ * - `id`: exposed model ID requested by clients & returned by `/models`
+ * - `upstream`: optional upstream model ID (empty means passthrough = `id`)
+ */
+interface ChannelModelRow {
+  uid: string
+  id: string
+  upstream: string
+  status: ModelVerificationStatus
+  verifiedSig?: string
+  latencyMs?: number
+  lastError?: string
+}
+
+interface ChannelFormState {
+  name: string
+  provider_type: ProviderType
+  base_url: string
+  anthropic_base_url: string
+  api_key: string
+  keep_existing_key: boolean
+  pricing: string
+  rows: ChannelModelRow[]
+}
+
+function emptyForm(): ChannelFormState {
+  return {
+    name: '',
+    provider_type: 'openai',
+    base_url: '',
+    anthropic_base_url: '',
+    api_key: '',
+    keep_existing_key: false,
+    pricing: '',
+    rows: [],
+  }
+}
+
+function channelToForm(ch: AdminChannel): ChannelFormState {
+  const modelMap = ch.model_map ?? {}
+  const mapEntries = Object.entries(modelMap)
+  const mapByKey = new Map<string, string>(mapEntries)
+  const seen = new Set<string>()
+  const rows: ChannelModelRow[] = []
+
+  for (const rawId of ch.models ?? []) {
+    const id = rawId.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const mapped = mapByKey.get(id)?.trim() ?? ''
+    rows.push({
+      uid: nextRowUid(),
+      id,
+      upstream: mapped && mapped !== id ? mapped : '',
+      status: 'saved',
+    })
+  }
+  for (const [rawId, rawUpstream] of mapEntries) {
+    const id = rawId.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const upstream = rawUpstream.trim()
+    rows.push({
+      uid: nextRowUid(),
+      id,
+      upstream: upstream && upstream !== id ? upstream : '',
+      status: 'saved',
+    })
+  }
+
+  return {
+    name: ch.name,
+    provider_type: ch.provider_type,
+    base_url: ch.base_url,
+    anthropic_base_url: ch.anthropic_base_url ?? '',
+    api_key: '',
+    keep_existing_key: true,
+    pricing: ch.pricing ?? '',
+    rows,
+  }
+}
+
+function endpointSignature(form: Pick<
+  ChannelFormState,
+  'provider_type' | 'base_url' | 'anthropic_base_url' | 'keep_existing_key' | 'api_key'
+>): string {
   return JSON.stringify([
-    form.provider_type, form.base_url.trim(), form.anthropic_base_url.trim(),
-    form.keep_existing_key, form.api_key, rowsToModelMap(form.model_map), model.trim(),
+    form.provider_type,
+    form.base_url.trim(),
+    form.anthropic_base_url.trim(),
+    form.keep_existing_key,
+    form.api_key,
   ])
 }
 
-/** Plain-text dump of one probe, for pasting into a ticket or chat. */
+function rowTestSignature(
+  form: Pick<
+    ChannelFormState,
+    'provider_type' | 'base_url' | 'anthropic_base_url' | 'keep_existing_key' | 'api_key'
+  >,
+  id: string,
+  upstream: string,
+): string {
+  const effectiveUpstream = upstream.trim() || id.trim()
+  return JSON.stringify([endpointSignature(form), effectiveUpstream])
+}
+
+function pairKey(id: string, upstream: string): string {
+  const trimmedId = id.trim()
+  const trimmedUp = upstream.trim()
+  return JSON.stringify([trimmedId, trimmedUp && trimmedUp !== trimmedId ? trimmedUp : ''])
+}
+
+/**
+ * Convert unified rows back into API fields.
+ * Built with `Object.fromEntries` so a `__proto__` model key is preserved as
+ * an own property instead of hitting `Object.prototype`'s accessor.
+ */
+function rowsToPayload(rows: ChannelModelRow[]): {
+  models: string[]
+  model_map: Record<string, string>
+} {
+  const seen = new Set<string>()
+  const models: string[] = []
+  const mapEntries: [string, string][] = []
+  for (const row of rows) {
+    const id = row.id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    models.push(id)
+    const upstream = row.upstream.trim()
+    if (upstream && upstream !== id) {
+      mapEntries.push([id, upstream])
+    }
+  }
+  return {
+    models,
+    model_map: Object.fromEntries(mapEntries),
+  }
+}
+
+function sameModelMap(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  return (
+    ka.length === kb.length &&
+    ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && b[k] === a[k])
+  )
+}
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
+function duplicateExposedIds(rows: ChannelModelRow[]): string[] {
+  const seen = new Set<string>()
+  const dupes = new Set<string>()
+  for (const row of rows) {
+    const id = row.id.trim()
+    if (!id) continue
+    if (seen.has(id)) dupes.add(id)
+    seen.add(id)
+  }
+  return [...dupes]
+}
+
+function probePassed(results: ChannelTestResult[]): boolean {
+  return (
+    results.length > 0 &&
+    results.every((r) => r.outcome === 'ok' || r.outcome === 'skipped') &&
+    results.some((r) => r.outcome === 'ok')
+  )
+}
+
+function probeLatency(results: ChannelTestResult[]): number | undefined {
+  const ok = results.find((r) => r.outcome === 'ok' && r.latency_ms !== undefined)
+  return ok?.latency_ms
+}
+
+function probeFailureSummary(results: ChannelTestResult[]): string {
+  const bad = results.find((r) => r.outcome === 'error' || r.outcome === 'warn')
+  if (!bad) return 'Probe did not confirm the model.'
+  return bad.detail ? `${bad.message} (${bad.detail})` : bad.message
+}
+
+function EndpointLine({ label, url }: { label: string; url: string }) {
+  return (
+    <div className="channel-endpoint" title={`${label}: ${url}`}>
+      <span className="channel-endpoint-label">{label}</span>
+      <span className="channel-endpoint-url">{url}</span>
+    </div>
+  )
+}
+
 function debugReport(r: ChannelTestResult): string {
   const d = r.debug
   const lines = [
@@ -154,10 +270,6 @@ function debugReport(r: ChannelTestResult): string {
   return lines.filter(Boolean).join('\n')
 }
 
-/**
- * Raw exchange for one probe. Failures open with the upstream response (or
- * transport error) visible, since that's what you debug from.
- */
 function ProbeDebugView({ result }: { result: ChannelTestResult }) {
   const { push } = useToast()
   const d = result.debug!
@@ -165,7 +277,6 @@ function ProbeDebugView({ result }: { result: ChannelTestResult }) {
   const headers = d.response_headers ?? []
 
   const copy = () => {
-    // navigator.clipboard is undefined on plain-HTTP non-localhost origins.
     if (!navigator.clipboard?.writeText) {
       push('Clipboard unavailable here (needs HTTPS) — select the text instead')
       return
@@ -218,447 +329,38 @@ function ProbeDebugView({ result }: { result: ChannelTestResult }) {
   )
 }
 
-interface ConnectionTestProps {
-  mode: 'create' | 'edit'
-  /** Saved channel name (edit mode) — lets the server use the stored key. */
-  channelName: string
-  form: ChannelFormState
-  /** Why the test can't run yet, or undefined when it can. */
-  blockedReason?: string
+interface LastProbeState {
+  label: string
+  passed: boolean
+  results?: ChannelTestResult[]
+  error?: string
 }
 
-/**
- * Probes the upstream with the *unsaved* form values, so a wrong base URL or
- * key shows up here instead of in an agent after the channel is live.
- */
-function ConnectionTest({ mode, channelName, form, blockedReason }: ConnectionTestProps) {
-  const [model, setModel] = useState('')
-  const [running, setRunning] = useState(false)
-  const [results, setResults] = useState<ChannelTestResult[] | null>(null)
-  const [error, setError] = useState<string | undefined>()
-  const [ranWith, setRanWith] = useState('')
-
-  const stale = results !== null && ranWith !== testSignature(form, model)
-  const modelMap = rowsToModelMap(form.model_map)
-  const suggestions = [...new Set([
-    ...form.models,
-    ...Object.keys(modelMap),
-    ...(results ?? []).flatMap((r) => r.models ?? []),
-  ])]
-
-  async function run() {
-    const body: ChannelTestRequest = {
-      provider_type: form.provider_type,
-      base_url: form.base_url.trim(),
-      anthropic_base_url: form.anthropic_base_url.trim() || null,
-      model_map: Object.keys(modelMap).length ? modelMap : null,
-    }
-    if (model.trim()) body.model = model.trim()
-    if (mode === 'edit') body.name = channelName
-    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
-
-    setRunning(true)
-    setError(undefined)
-    const signature = testSignature(form, model)
-    try {
-      const res = await api.testChannel(body)
-      setResults(res.results)
-      setRanWith(signature)
-    } catch (err) {
-      setResults(null)
-      setError(errorMessage(err))
-    } finally {
-      setRunning(false)
-    }
-  }
-
-  return (
-    <div className="channel-test">
-      <div className="channel-test-controls">
-        <input
-          className="input"
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !blockedReason && !running) void run() }}
-          placeholder="Test model (optional), e.g. MiniMax-M2"
-          list="channel-test-models"
-          aria-label="Test model"
-          style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)' }}
-        />
-        <datalist id="channel-test-models">
-          {suggestions.map((m) => <option key={m} value={m} />)}
-        </datalist>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => void run()}
-          disabled={running || !!blockedReason}
-          title={blockedReason}
-          style={{ height: 36, flexShrink: 0 }}
-        >
-          {running
-            ? <span className="spinner" style={{ width: 12, height: 12 }} />
-            : <Icon name="zap" size={12} />}
-          {running ? 'Testing…' : 'Test connection'}
-        </button>
-      </div>
-
-      {error && <div className="channel-test-error">{error}</div>}
-
-      {results && (
-        <div className={`channel-test-results${stale ? ' is-stale' : ''}`} aria-live="polite">
-          {stale && (
-            <div className="channel-test-stale">Settings changed since this test — run it again.</div>
-          )}
-          {results.map((r) => (
-            <div key={r.protocol} className="channel-test-row">
-              <div className="channel-test-head">
-                <span className={`dot ${OUTCOME_DOT[r.outcome]}`} />
-                <strong>{PROTOCOL_LABEL[r.protocol]}</strong>
-                <span className="channel-test-meta">
-                  {[
-                    r.kind === 'models' ? 'GET /models' : r.kind === 'chat' ? '1-token chat' : null,
-                    r.status ? `HTTP ${r.status}` : null,
-                    r.latency_ms !== undefined ? `${r.latency_ms} ms` : null,
-                  ].filter(Boolean).join(' · ')}
-                </span>
-              </div>
-              <div className="channel-test-message">{r.message}</div>
-              {/* Transport errors are shown in full in the debug block below. */}
-              {r.detail && !r.debug?.error && <div className="channel-test-detail">{r.detail}</div>}
-              {r.url && <div className="channel-test-url" title={r.url}>{r.url}</div>}
-              {r.debug && <ProbeDebugView result={r} />}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-interface SupportedModelsEditorProps {
-  mode: 'create' | 'edit'
-  channelName: string
-  form: ChannelFormState
-  blockedReason?: string
-  onChange: (models: string[]) => void
-}
-
-/**
- * Lets the admin declare which models this channel supports — either by
- * fetching `/models` from `base_url` and picking from the list, or by adding
- * model IDs manually.
- */
-function SupportedModelsEditor({
-  mode, channelName, form, blockedReason, onChange,
-}: SupportedModelsEditorProps) {
-  const [manualInput, setManualInput] = useState('')
-  const [fetching, setFetching] = useState(false)
-  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null)
-  const [notice, setNotice] = useState<{ kind: 'err' | 'info'; text: string; detail?: string } | null>(null)
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [search, setSearch] = useState('')
-  const fetchSeq = useRef(0)
-
-  // Clear stale fetched list/notice whenever the target endpoint changes.
-  useEffect(() => {
-    fetchSeq.current += 1
-    setFetching(false)
-    setFetchedModels(null)
-    setPickerOpen(false)
-    setNotice(null)
-    setSearch('')
-  }, [form.provider_type, form.base_url.trim()])
-
-  const selectedSet = new Set(form.models)
-
-  function addManual() {
-    const items = manualInput
-      .split(/[,\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (items.length === 0) return
-    const next = [...form.models]
-    for (const item of items) {
-      if (!selectedSet.has(item)) {
-        next.push(item)
-        selectedSet.add(item)
-      }
-    }
-    onChange(next)
-    setManualInput('')
-  }
-
-  function removeModel(model: string) {
-    onChange(form.models.filter((m) => m !== model))
-  }
-
-  function toggleModel(model: string) {
-    if (selectedSet.has(model)) {
-      onChange(form.models.filter((m) => m !== model))
-    } else {
-      onChange([...form.models, model])
-    }
-  }
-
-  async function fetchFromUpstream() {
-    const body: ChannelModelsRequest = {
-      provider_type: form.provider_type,
-      base_url: form.base_url.trim(),
-    }
-    if (mode === 'edit') body.name = channelName
-    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
-
-    const seq = ++fetchSeq.current
-    setFetching(true)
-    setNotice(null)
-    try {
-      const res = await api.fetchChannelModels(body)
-      if (seq !== fetchSeq.current) return
-      if (!res.ok) {
-        setFetchedModels(null)
-        setPickerOpen(false)
-        setNotice({
-          kind: 'err',
-          text: res.message || 'Could not fetch /models from this base URL. You can still add models manually below.',
-          detail: res.detail,
-        })
-      } else if (res.models.length === 0) {
-        setFetchedModels([])
-        setPickerOpen(false)
-        setNotice({
-          kind: 'info',
-          text: 'The /models endpoint answered, but returned no models. Add model IDs manually below.',
-        })
-      } else {
-        setFetchedModels(res.models)
-        setPickerOpen(true)
-        setSearch('')
-      }
-    } catch (err) {
-      if (seq !== fetchSeq.current) return
-      setFetchedModels(null)
-      setPickerOpen(false)
-      setNotice({ kind: 'err', text: errorMessage(err) })
-    } finally {
-      if (seq === fetchSeq.current) setFetching(false)
-    }
-  }
-
-  const filteredFetched = (fetchedModels ?? []).filter((m) =>
-    !search.trim() || m.toLowerCase().includes(search.trim().toLowerCase()),
-  )
-
-  function selectAllFiltered() {
-    const next = [...form.models]
-    for (const m of filteredFetched) {
-      if (!selectedSet.has(m)) {
-        next.push(m)
-        selectedSet.add(m)
-      }
-    }
-    onChange(next)
-  }
-
-  function deselectAllFiltered() {
-    const toRemove = new Set(filteredFetched)
-    onChange(form.models.filter((m) => !toRemove.has(m)))
-  }
-
-  return (
-    <div className="channel-models">
-      <div className="channel-models-controls">
-        <input
-          className="input"
-          value={manualInput}
-          onChange={(e) => setManualInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              addManual()
-            }
-          }}
-          placeholder="Add model ID (comma-separated), e.g. gpt-4o"
-          aria-label="Add model ID"
-          style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)' }}
-        />
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={addManual}
-          disabled={!manualInput.trim()}
-          style={{ height: 36, flexShrink: 0 }}
-        >
-          <Icon name="plus" size={12} /> Add
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => void fetchFromUpstream()}
-          disabled={fetching || !!blockedReason}
-          title={blockedReason || 'Fetch available models from base_url /models'}
-          style={{ height: 36, flexShrink: 0 }}
-        >
-          {fetching
-            ? <span className="spinner" style={{ width: 12, height: 12 }} />
-            : <Icon name="download" size={12} />}
-          {fetching ? 'Fetching…' : 'Fetch /models'}
-        </button>
-      </div>
-
-      {notice && (
-        <div className={`channel-models-notice is-${notice.kind}`}>
-          <div>{notice.text}</div>
-          {notice.detail && (
-            <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 11, opacity: 0.9 }}>
-              {notice.detail}
-            </div>
-          )}
-        </div>
-      )}
-
-      {fetchedModels && fetchedModels.length > 0 && !pickerOpen && (
-        <div className="channel-models-picker-meta">
-          <span>Fetched {fetchedModels.length} models from upstream.</span>
-          <button type="button" className="channel-models-link" onClick={() => setPickerOpen(true)}>
-            Show picker
-          </button>
-        </div>
-      )}
-
-      {pickerOpen && fetchedModels && fetchedModels.length > 0 && (
-        <div className="channel-models-picker">
-          <div className="channel-models-picker-head">
-            <input
-              className="input btn-sm"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={`Filter ${fetchedModels.length} fetched models…`}
-              aria-label="Filter fetched models"
-              style={{ flex: 1, minWidth: 160, height: 30, fontSize: 12 }}
-            />
-            <button
-              type="button"
-              className="channel-models-link"
-              onClick={() => setPickerOpen(false)}
-            >
-              Hide
-            </button>
-          </div>
-          <div className="channel-models-picker-meta">
-            <span>
-              Showing {filteredFetched.length} of {fetchedModels.length}
-            </span>
-            <span className="channel-models-picker-actions">
-              <button
-                type="button"
-                className="channel-models-link"
-                onClick={selectAllFiltered}
-                disabled={filteredFetched.length === 0}
-              >
-                Select all
-              </button>
-              <button
-                type="button"
-                className="channel-models-link"
-                onClick={deselectAllFiltered}
-                disabled={filteredFetched.length === 0}
-              >
-                Deselect all
-              </button>
-            </span>
-          </div>
-          <div className="channel-models-list" role="listbox" aria-label="Available models">
-            {filteredFetched.length === 0 ? (
-              <div style={{ padding: '12px 8px', fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
-                No fetched models match “{search}”.
-              </div>
-            ) : (
-              filteredFetched.map((m) => (
-                <label key={m} className="channel-models-option" title={m}>
-                  <input
-                    type="checkbox"
-                    checked={selectedSet.has(m)}
-                    onChange={() => toggleModel(m)}
-                  />
-                  <span>{m}</span>
-                </label>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {form.models.length > 0 && (
-        <>
-          <div className="channel-models-selected-head">
-            <span>{form.models.length} model{form.models.length === 1 ? '' : 's'} selected</span>
-            <button
-              type="button"
-              className="channel-models-link"
-              onClick={() => onChange([])}
-            >
-              Clear all
-            </button>
-          </div>
-          <div className="channel-models-chips">
-            {form.models.map((m) => (
-              <span key={m} className="channel-model-chip" title={m}>
-                <span>{m}</span>
-                <button
-                  type="button"
-                  aria-label={`Remove ${m}`}
-                  onClick={() => removeModel(m)}
-                >
-                  <Icon name="x" size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-interface ChannelFormState {
-  name: string
-  provider_type: ProviderType
-  base_url: string
-  anthropic_base_url: string
-  api_key: string
-  keep_existing_key: boolean
-  /** Selected pricing rule name, or '' for untracked. */
-  pricing: string
-  models: string[]
-  model_map: ModelMapRow[]
-}
-
-function emptyForm(): ChannelFormState {
-  return {
-    name: '',
-    provider_type: 'openai',
-    base_url: '',
-    anthropic_base_url: '',
-    api_key: '',
-    keep_existing_key: false,
-    pricing: '',
-    models: [],
-    model_map: [],
-  }
-}
-
-function channelToForm(ch: AdminChannel): ChannelFormState {
-  return {
-    name: ch.name,
-    provider_type: ch.provider_type,
-    base_url: ch.base_url,
-    anthropic_base_url: ch.anthropic_base_url ?? '',
-    api_key: '',
-    keep_existing_key: true,
-    pricing: ch.pricing ?? '',
-    models: ch.models ?? [],
-    model_map: modelMapToRows(ch.model_map),
+function StatusBadge({ row }: { row: ChannelModelRow }) {
+  switch (row.status) {
+    case 'fetched':
+      return <span className="channel-pill is-info" title="Confirmed in upstream /models">From upstream</span>
+    case 'tested':
+      return (
+        <span className="channel-pill is-ok" title={row.latencyMs !== undefined ? `Passed live probe (${row.latencyMs} ms)` : 'Passed live probe'}>
+          <Icon name="check" size={10} />
+          {row.latencyMs !== undefined ? `Verified · ${row.latencyMs}ms` : 'Verified'}
+        </span>
+      )
+    case 'saved':
+      return <span className="channel-pill is-muted" title="Already saved on this channel">Saved</span>
+    case 'failed':
+      return (
+        <span className="channel-pill is-err" title={row.lastError || 'Live probe failed'}>
+          <Icon name="alert" size={10} /> Failed
+        </span>
+      )
+    case 'unverified':
+      return (
+        <span className="channel-pill is-warn" title="Run test to verify before saving">
+          Needs test
+        </span>
+      )
   }
 }
 
@@ -674,19 +376,117 @@ interface ChannelEditorProps {
   onSubmit: (form: ChannelFormState) => void
 }
 
-function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onCancel, onSubmit }: ChannelEditorProps) {
+function ChannelEditor({
+  open, mode, initial, templates, rules, busy, error, onCancel, onSubmit,
+}: ChannelEditorProps) {
   const [form, setForm] = useState<ChannelFormState>(initial)
+  const [syncedInitial, setSyncedInitial] = useState<ChannelFormState | null>(open ? initial : null)
+  const [fetching, setFetching] = useState(false)
+  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null)
+  const [fetchNotice, setFetchNotice] = useState<{ kind: 'err' | 'info'; text: string; detail?: string } | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const [addId, setAddId] = useState('')
+  const [addUpstream, setAddUpstream] = useState('')
+  const [addError, setAddError] = useState<string | undefined>()
+  const [testingKey, setTestingKey] = useState<string | null>(null)
+  const [batchTesting, setBatchTesting] = useState(false)
+  const [lastProbe, setLastProbe] = useState<LastProbeState | null>(null)
+  const fetchSeq = useRef(0)
+  const probeSeq = useRef(0)
+  const prevEndpointSigRef = useRef<string>(endpointSignature(initial))
 
-  // Reset the form whenever the modal (re)opens with new initial values.
+  const initialEndpointSig = useMemo(() => endpointSignature(initial), [initial])
+  const initialSavedKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const r of initial.rows) {
+      keys.add(pairKey(r.id, r.upstream))
+    }
+    return keys
+  }, [initial])
+
+  // Reset form and transient fetch/test state whenever modal opens with new initial values.
   useEffect(() => {
-    if (open) setForm(initial)
+    if (open) {
+      fetchSeq.current += 1
+      probeSeq.current += 1
+      prevEndpointSigRef.current = endpointSignature(initial)
+      setSyncedInitial(initial)
+      setForm(initial)
+      setFetching(false)
+      setFetchedModels(null)
+      setFetchNotice(null)
+      setPickerOpen(false)
+      setSearch('')
+      setAddId('')
+      setAddUpstream('')
+      setAddError(undefined)
+      setTestingKey(null)
+      setBatchTesting(false)
+      setLastProbe(null)
+    } else {
+      fetchSeq.current += 1
+      probeSeq.current += 1
+      setSyncedInitial(null)
+    }
   }, [open, initial])
 
+  const fetchedSet = useMemo(() => new Set(fetchedModels ?? []), [fetchedModels])
   const currentTemplate = templates.find((t) => t.provider_type === form.provider_type)
+  const currentEndpointSig = endpointSignature(form)
 
-  // Selecting a provider pre-fills its default endpoints (from providers.json).
-  // Create: always overwrite. Edit: only fill empty fields, never clobber a
-  // custom URL already set on the channel.
+  function evaluateStatus(
+    row: ChannelModelRow,
+    targetForm: ChannelFormState,
+    availableFetched: Set<string>,
+  ): ModelVerificationStatus {
+    const id = row.id.trim()
+    const upstream = row.upstream.trim()
+    const effectiveUpstream = upstream || id
+    if (effectiveUpstream && availableFetched.has(effectiveUpstream)) return 'fetched'
+    if (
+      mode === 'edit' &&
+      endpointSignature(targetForm) === initialEndpointSig &&
+      initialSavedKeys.has(pairKey(id, upstream))
+    ) {
+      return 'saved'
+    }
+    if (row.verifiedSig && id && row.verifiedSig === rowTestSignature(targetForm, id, upstream)) {
+      return 'tested'
+    }
+    return 'unverified'
+  }
+
+  // Invalidate fetched list, in-flight probes, and affected row statuses whenever
+  // connection settings change. Running in an effect avoids stale closures and
+  // keeps state updaters pure under React StrictMode.
+  useEffect(() => {
+    if (!open || syncedInitial !== initial) return
+    if (currentEndpointSig === prevEndpointSigRef.current) return
+    prevEndpointSigRef.current = currentEndpointSig
+    fetchSeq.current += 1
+    probeSeq.current += 1
+    setFetching(false)
+    setFetchedModels(null)
+    setPickerOpen(false)
+    setFetchNotice(null)
+    setLastProbe(null)
+    setAddError(undefined)
+    setTestingKey(null)
+    setBatchTesting(false)
+    const emptyFetched = new Set<string>()
+    setForm((prev) => ({
+      ...prev,
+      rows: prev.rows.map((r) => {
+        const nextStatus = evaluateStatus(r, prev, emptyFetched)
+        return nextStatus === r.status
+          ? r
+          : { ...r, status: nextStatus, lastError: nextStatus === 'failed' ? r.lastError : undefined }
+      }),
+    }))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, syncedInitial, initial, currentEndpointSig])
+
   function handleProviderChange(pt: ProviderType) {
     const tpl = templates.find((t) => t.provider_type === pt)
     setForm((f) => {
@@ -717,25 +517,12 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
     }))
   }
 
-  const setMapRow = (i: number, k: keyof ModelMapRow, v: string) =>
-    setForm((f) => ({
-      ...f,
-      model_map: f.model_map.map((row, idx) => (idx === i ? { ...row, [k]: v } : row)),
-    }))
-  const addMapRow = () =>
-    setForm((f) => ({ ...f, model_map: [...f.model_map, { from: '', to: '' }] }))
-  const removeMapRow = (i: number) =>
-    setForm((f) => ({ ...f, model_map: f.model_map.filter((_, idx) => idx !== i) }))
-
   const idInvalid = mode === 'create' && !form.name.trim()
   const baseInvalid = !form.base_url.trim()
   const keyInvalid = mode === 'create'
     ? !form.api_key.trim()
     : !form.keep_existing_key && !form.api_key.trim()
-  const mapDupes = duplicateSources(form.model_map)
-  // Block on ambiguity/unfinished input rather than silently dropping a mapping.
-  const mapInvalid = mapDupes.length > 0 || hasIncompleteRow(form.model_map)
-  // The server only reuses a saved key for hosts it already goes to.
+
   const savedOrigins = [initial.base_url, initial.anthropic_base_url].map(originOf).filter(Boolean)
   const storedKeyToNewHost = mode === 'edit' && form.keep_existing_key
     && [form.base_url, form.anthropic_base_url]
@@ -748,255 +535,947 @@ function ChannelEditor({ open, mode, initial, templates, rules, busy, error, onC
       return o !== null && !savedOrigins.includes(o)
     })()
 
+  const testBlockedReason = baseInvalid
+    ? 'Enter a base URL first'
+    : keyInvalid
+      ? 'Enter an API key first'
+      : storedKeyToNewHost
+        ? 'Host changed — tick “Replace the current key” and enter the key to test'
+        : undefined
+
+  const fetchBlockedReason = baseInvalid
+    ? 'Enter a base URL first'
+    : keyInvalid
+      ? 'Enter an API key first'
+      : storedKeyToNewBaseHost
+        ? 'Base URL host changed — tick “Replace the current key” and enter the key to fetch'
+        : undefined
+
+  async function probeModel(exposedId: string, upstream: string): Promise<ChannelTestResult[]> {
+    const id = exposedId.trim()
+    const up = upstream.trim()
+    const body: ChannelTestRequest = {
+      provider_type: form.provider_type,
+      base_url: form.base_url.trim(),
+      anthropic_base_url: form.anthropic_base_url.trim() || null,
+      model_map: up && up !== id ? Object.fromEntries([[id, up]]) : null,
+      model: id,
+    }
+    if (mode === 'edit') body.name = initial.name
+    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
+    const res = await api.testChannel(body)
+    return res.results
+  }
+
+  async function fetchFromUpstream() {
+    const body: ChannelModelsRequest = {
+      provider_type: form.provider_type,
+      base_url: form.base_url.trim(),
+    }
+    if (mode === 'edit') body.name = initial.name
+    if (mode === 'create' || !form.keep_existing_key) body.api_key = form.api_key
+
+    const seq = ++fetchSeq.current
+    setFetching(true)
+    setFetchNotice(null)
+    try {
+      const res = await api.fetchChannelModels(body)
+      if (seq !== fetchSeq.current) return
+      if (!res.ok) {
+        setFetchedModels(null)
+        setPickerOpen(false)
+        setFetchNotice({
+          kind: 'err',
+          text: res.message || 'Could not fetch /models from this base URL. Add model IDs manually using Test & Add below.',
+          detail: res.detail,
+        })
+      } else if (res.models.length === 0) {
+        setFetchedModels([])
+        setPickerOpen(false)
+        setFetchNotice({
+          kind: 'info',
+          text: 'The /models endpoint answered, but returned no models. Add model IDs manually using Test & Add below.',
+        })
+      } else {
+        const fetched = new Set(res.models)
+        setFetchedModels(res.models)
+        setPickerOpen(true)
+        setSearch('')
+        // Re-evaluate existing rows so models confirmed by upstream /models
+        // immediately transition out of `unverified` / `failed`.
+        setForm((prev) => ({
+          ...prev,
+          rows: prev.rows.map((r) => {
+            const nextStatus = evaluateStatus(r, prev, fetched)
+            return {
+              ...r,
+              status: nextStatus,
+              verifiedSig: nextStatus === 'fetched'
+                ? rowTestSignature(prev, r.id, r.upstream)
+                : r.verifiedSig,
+              lastError: nextStatus === 'failed' ? r.lastError : undefined,
+            }
+          }),
+        }))
+      }
+    } catch (err) {
+      if (seq !== fetchSeq.current) return
+      setFetchedModels(null)
+      setPickerOpen(false)
+      setFetchNotice({ kind: 'err', text: errorMessage(err) })
+    } finally {
+      if (seq === fetchSeq.current) setFetching(false)
+    }
+  }
+
+  function isUpstreamChecked(model: string): boolean {
+    return form.rows.some((r) => (r.upstream.trim() || r.id.trim()) === model)
+  }
+
+  function toggleFetchedModel(model: string) {
+    setForm((f) => {
+      const hasMatch = f.rows.some((r) => (r.upstream.trim() || r.id.trim()) === model)
+      if (hasMatch) {
+        return { ...f, rows: f.rows.filter((r) => (r.upstream.trim() || r.id.trim()) !== model) }
+      }
+      const idTaken = f.rows.some((r) => r.id.trim() === model)
+      if (idTaken) {
+        return f
+      }
+      return {
+        ...f,
+        rows: [
+          ...f.rows,
+          {
+            uid: nextRowUid(),
+            id: model,
+            upstream: '',
+            status: 'fetched',
+            verifiedSig: rowTestSignature(f, model, ''),
+          },
+        ],
+      }
+    })
+  }
+
+  const filteredFetched = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return (fetchedModels ?? []).filter((m) => !q || m.toLowerCase().includes(q))
+  }, [fetchedModels, search])
+
+  function selectAllFiltered() {
+    setForm((f) => {
+      const presentUpstreams = new Set(f.rows.map((r) => r.upstream.trim() || r.id.trim()))
+      const presentIds = new Set(f.rows.map((r) => r.id.trim()))
+      const additions: ChannelModelRow[] = []
+      for (const m of filteredFetched) {
+        if (!presentUpstreams.has(m) && !presentIds.has(m)) {
+          presentUpstreams.add(m)
+          presentIds.add(m)
+          additions.push({
+            uid: nextRowUid(),
+            id: m,
+            upstream: '',
+            status: 'fetched',
+            verifiedSig: rowTestSignature(f, m, ''),
+          })
+        }
+      }
+      return additions.length ? { ...f, rows: [...f.rows, ...additions] } : f
+    })
+  }
+
+  function deselectAllFiltered() {
+    const removeSet = new Set(filteredFetched)
+    setForm((f) => ({
+      ...f,
+      rows: f.rows.filter((r) => !removeSet.has(r.upstream.trim() || r.id.trim())),
+    }))
+  }
+
+  async function handleTestAndAdd() {
+    setAddError(undefined)
+    const id = addId.trim()
+    const rawUpstream = addUpstream.trim()
+    const upstream = rawUpstream === id ? '' : rawUpstream
+
+    if (!id) {
+      setAddError('Enter a model ID first.')
+      return
+    }
+    if (isGlobPattern(id)) {
+      setAddError('Model ID must be a concrete name, not a glob pattern (*, ?, [, ]).')
+      return
+    }
+    if (form.rows.some((r) => r.id.trim() === id)) {
+      setAddError(`"${id}" is already in the list.`)
+      return
+    }
+
+    const effectiveUpstream = upstream || id
+    const label = upstream ? `${id} → ${upstream}` : id
+
+    // Skip chat probe when the upstream ID was already returned by `/models`.
+    if (fetchedSet.has(effectiveUpstream)) {
+      setForm((f) => ({
+        ...f,
+        rows: [
+          ...f.rows,
+          {
+            uid: nextRowUid(),
+            id,
+            upstream,
+            status: 'fetched',
+            verifiedSig: rowTestSignature(f, id, upstream),
+          },
+        ],
+      }))
+      setAddId('')
+      setAddUpstream('')
+      setLastProbe(null)
+      return
+    }
+
+    if (testBlockedReason) {
+      setAddError(testBlockedReason)
+      return
+    }
+
+    setTestingKey('add')
+    const seq = probeSeq.current
+    const sigAtStart = rowTestSignature(form, id, upstream)
+    try {
+      const results = await probeModel(id, upstream)
+      if (seq !== probeSeq.current) return
+      if (probePassed(results)) {
+        const latencyMs = probeLatency(results)
+        setForm((f) => {
+          if (f.rows.some((r) => r.id.trim() === id)) return f
+          return {
+            ...f,
+            rows: [
+              ...f.rows,
+              {
+                uid: nextRowUid(),
+                id,
+                upstream,
+                status: endpointSignature(f) === endpointSignature(form) ? 'tested' : 'unverified',
+                verifiedSig: sigAtStart,
+                latencyMs,
+              },
+            ],
+          }
+        })
+        setAddId('')
+        setAddUpstream('')
+        setLastProbe({ label, passed: true, results })
+      } else {
+        setLastProbe({ label, passed: false, results })
+        setAddError(probeFailureSummary(results))
+      }
+    } catch (err) {
+      if (seq !== probeSeq.current) return
+      const msg = errorMessage(err)
+      setLastProbe({ label, passed: false, error: msg })
+      setAddError(msg)
+    } finally {
+      if (seq === probeSeq.current) setTestingKey(null)
+    }
+  }
+
+  async function handleTestRow(row: ChannelModelRow, expectedSeq?: number): Promise<boolean> {
+    const id = row.id.trim()
+    const upstream = row.upstream.trim()
+    if (!id || isGlobPattern(id)) return false
+    const label = upstream && upstream !== id ? `${id} → ${upstream}` : id
+    const seq = expectedSeq ?? probeSeq.current
+    const sigAtStart = rowTestSignature(form, id, upstream)
+
+    setTestingKey(row.uid)
+    try {
+      const results = await probeModel(id, upstream)
+      if (seq !== probeSeq.current) return false
+      const passed = probePassed(results)
+      const latencyMs = probeLatency(results)
+      const failure = passed ? undefined : probeFailureSummary(results)
+      setLastProbe({ label, passed, results })
+      setForm((f) => ({
+        ...f,
+        rows: f.rows.map((r) => {
+          if (r.uid !== row.uid) return r
+          if (rowTestSignature(f, r.id, r.upstream) !== sigAtStart) return r
+          return passed
+            ? { ...r, status: 'tested', verifiedSig: sigAtStart, latencyMs, lastError: undefined }
+            : { ...r, status: 'failed', verifiedSig: undefined, latencyMs: undefined, lastError: failure }
+        }),
+      }))
+      return passed
+    } catch (err) {
+      if (seq !== probeSeq.current) return false
+      const msg = errorMessage(err)
+      setLastProbe({ label, passed: false, error: msg })
+      setForm((f) => ({
+        ...f,
+        rows: f.rows.map((r) =>
+          r.uid === row.uid && rowTestSignature(f, r.id, r.upstream) === sigAtStart
+            ? { ...r, status: 'failed', verifiedSig: undefined, lastError: msg }
+            : r,
+        ),
+      }))
+      return false
+    } finally {
+      if (seq === probeSeq.current) setTestingKey(null)
+    }
+  }
+
+  async function handleTestUnverified() {
+    if (testBlockedReason) return
+    const targets = form.rows.filter(
+      (r) =>
+        (r.status === 'unverified' || r.status === 'failed') &&
+        r.id.trim() &&
+        !isGlobPattern(r.id.trim()),
+    )
+    if (targets.length === 0) return
+    const seq = probeSeq.current
+    setBatchTesting(true)
+    try {
+      for (const row of targets) {
+        if (seq !== probeSeq.current) break
+        await handleTestRow(row, seq)
+      }
+    } finally {
+      if (seq === probeSeq.current) setBatchTesting(false)
+    }
+  }
+
+  function updateRowId(uid: string, nextId: string) {
+    setForm((f) => ({
+      ...f,
+      rows: f.rows.map((r) => {
+        if (r.uid !== uid) return r
+        // Smart alias: editing the exposed ID of an unmapped fetched model
+        // automatically preserves the upstream ID so verification stays valid.
+        const prevId = r.id.trim()
+        const autoUpstream = !r.upstream.trim() && prevId && fetchedSet.has(prevId) && nextId.trim() !== prevId
+          ? prevId
+          : r.upstream
+        const updated: ChannelModelRow = { ...r, id: nextId, upstream: autoUpstream }
+        const status = evaluateStatus(updated, f, fetchedSet)
+        return {
+          ...updated,
+          status,
+          lastError: status === 'failed' ? r.lastError : undefined,
+        }
+      }),
+    }))
+  }
+
+  function updateRowUpstream(uid: string, nextUpstream: string) {
+    setForm((f) => ({
+      ...f,
+      rows: f.rows.map((r) => {
+        if (r.uid !== uid) return r
+        const updated: ChannelModelRow = { ...r, upstream: nextUpstream }
+        const status = evaluateStatus(updated, f, fetchedSet)
+        return {
+          ...updated,
+          status,
+          lastError: status === 'failed' ? r.lastError : undefined,
+        }
+      }),
+    }))
+  }
+
+  function removeRow(uid: string) {
+    setForm((f) => ({ ...f, rows: f.rows.filter((r) => r.uid !== uid) }))
+  }
+
+  const duplicateIds = useMemo(() => duplicateExposedIds(form.rows), [form.rows])
+  const hasEmptyId = form.rows.some((r) => !r.id.trim())
+  const hasGlobId = form.rows.some((r) => r.id.trim() && isGlobPattern(r.id.trim()))
+  const unverifiedRows = form.rows.filter((r) => r.status === 'unverified' || r.status === 'failed')
+  const testableUnverifiedRows = unverifiedRows.filter(
+    (r) => r.id.trim() && !isGlobPattern(r.id.trim()),
+  )
+  const mappedCount = form.rows.filter((r) => {
+    const id = r.id.trim()
+    const up = r.upstream.trim()
+    return id && up && up !== id
+  }).length
+  const testingAny = testingKey !== null || batchTesting
+
+  const blockingMessage: { kind: 'warn' | 'err'; text: string } | null = (() => {
+    if (idInvalid) return { kind: 'warn', text: 'Enter a channel name.' }
+    if (baseInvalid) return { kind: 'warn', text: 'Enter a base URL.' }
+    if (keyInvalid) return { kind: 'warn', text: 'Enter an API key.' }
+    if (form.rows.length === 0) return { kind: 'warn', text: 'Add at least one model ID.' }
+    if (hasEmptyId) return { kind: 'err', text: 'Every model row must have an exposed model ID.' }
+    if (hasGlobId) return { kind: 'err', text: 'Model IDs must be concrete names (no *, ?, [, ]).' }
+    if (duplicateIds.length > 0) {
+      return { kind: 'err', text: `Duplicate model ID: ${duplicateIds.join(', ')}.` }
+    }
+    if (unverifiedRows.length > 0) {
+      return {
+        kind: 'warn',
+        text: `${unverifiedRows.length} model${unverifiedRows.length === 1 ? '' : 's'} need${unverifiedRows.length === 1 ? 's' : ''} to pass test before saving.`,
+      }
+    }
+    return null
+  })()
+
+  const canSubmit = !busy && !testingAny && blockingMessage === null
+
   return (
     <Modal
       open={open}
-      onClose={busy ? () => {} : onCancel}
+      onClose={busy || testingAny ? () => {} : onCancel}
       title={mode === 'create' ? 'Create channel' : `Edit channel · ${initial.name}`}
-      width={560}
+      width={840}
       footer={
-        <>
-          <button className="btn btn-sm" onClick={onCancel} disabled={busy}>Cancel</button>
-          <button
-            className="btn btn-primary btn-sm"
-            disabled={busy || idInvalid || baseInvalid || keyInvalid || mapInvalid}
-            onClick={() => onSubmit(form)}
-          >
-            {busy ? <span className="spinner" style={{ width: 12, height: 12 }} /> : null}
-            {mode === 'create' ? 'Create channel' : 'Save changes'}
-          </button>
-        </>
-      }
-    >
-      {error && (
-        <div style={{ padding: '8px 12px', marginBottom: 14, borderRadius: 'var(--r-sm)', background: 'var(--err-soft)', color: 'var(--err)', fontSize: 13 }}>
-          {error}
-        </div>
-      )}
-
-      <div style={{ display: 'grid', gap: 14 }}>
-        <Field
-          label="Channel name"
-          hint={mode === 'edit' ? 'Channel name cannot be changed after creation.' : undefined}
-        >
-          <input
-            className="input"
-            value={form.name}
-            onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-            placeholder="e.g. openai-prod"
-            disabled={mode === 'edit'}
-            style={{ width: '100%' }}
-          />
-        </Field>
-
-        <Field
-          label="Provider type"
-          hint="Selecting a provider fills in its default endpoints below — you can still edit them."
-        >
-          <select
-            className="select"
-            value={form.provider_type}
-            onChange={(e) => handleProviderChange(e.target.value as ProviderType)}
-            style={{ width: '100%' }}
-          >
-            {PROVIDER_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
-          </select>
-        </Field>
-
-        <Field label="Base URL (OpenAI-compatible)">
-          <input
-            className="input"
-            value={form.base_url}
-            onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
-            placeholder={currentTemplate?.base_url || 'https://api.example.com/v1'}
-            style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
-          />
-          {currentTemplate && (form.base_url !== currentTemplate.base_url
-            || form.anthropic_base_url !== (currentTemplate.anthropic_base_url ?? '')) && (
+        <div className="channel-modal-footer">
+          <div className={`channel-modal-footer-status${blockingMessage ? ` is-${blockingMessage.kind}` : ''}`}>
+            {blockingMessage
+              ? blockingMessage.text
+              : `${form.rows.length} model${form.rows.length === 1 ? '' : 's'} ready${mappedCount > 0 ? ` · ${mappedCount} mapped` : ''}`}
+          </div>
+          <div className="channel-modal-footer-btns">
+            <button type="button" className="btn btn-sm" onClick={onCancel} disabled={busy}>
+              Cancel
+            </button>
             <button
               type="button"
-              onClick={applyDefaults}
-              style={{
-                marginTop: 6, padding: 0, border: 'none', background: 'none',
-                color: 'var(--brand)', fontSize: 11, cursor: 'pointer',
-              }}
+              className="btn btn-primary btn-sm"
+              disabled={!canSubmit}
+              onClick={() => onSubmit(form)}
             >
-              Reset to {form.provider_type} defaults
+              {busy ? <span className="spinner" style={{ width: 12, height: 12 }} /> : null}
+              {mode === 'create' ? 'Create channel' : 'Save changes'}
             </button>
-          )}
-        </Field>
-
-        <Field
-          label="Anthropic base URL (optional)"
-          hint="Set if this channel also serves /v1/messages on a separate URL"
-        >
-          <input
-            className="input"
-            value={form.anthropic_base_url}
-            onChange={(e) => setForm((f) => ({ ...f, anthropic_base_url: e.target.value }))}
-            placeholder={currentTemplate?.anthropic_base_url || 'https://api.example.com/anthropic'}
-            style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
-          />
-        </Field>
-
-        <Field
-          label={mode === 'edit' ? 'API key' : 'API key (upstream secret)'}
-          hint={mode === 'edit' && form.keep_existing_key
-            ? 'Leave as-is to keep the current key. Toggle below to rotate.'
-            : undefined}
-        >
-          {mode === 'edit' && (
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, fontSize: 12, color: 'var(--ink-2)', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={!form.keep_existing_key}
-                onChange={(e) => setForm((f) => ({ ...f, keep_existing_key: !e.target.checked, api_key: '' }))}
-              />
-              Replace the current key
-            </label>
-          )}
-          {(mode === 'create' || !form.keep_existing_key) && (
-            <input
-              className="input"
-              type="password"
-              value={form.api_key}
-              onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value }))}
-              placeholder="sk-…"
-              style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
-            />
-          )}
-        </Field>
-
-        <Field
-          label="Connection test"
-          hint="Runs from the gateway with the values above, before saving. Without a model it lists /models (no tokens used); with one it sends a 1-token chat request to each endpoint."
-        >
-          <ConnectionTest
-            mode={mode}
-            channelName={initial.name}
-            form={form}
-            blockedReason={baseInvalid
-              ? 'Enter a base URL first'
-              : keyInvalid ? 'Enter an API key first'
-              : storedKeyToNewHost
-                ? 'The host changed — tick “Replace the current key” and enter the key to test a new host'
-                : undefined}
-          />
-        </Field>
-
-        <Field
-          label="Supported models (optional)"
-          hint="Fetch from the upstream /models endpoint and pick from the list, or add model IDs manually."
-        >
-          <SupportedModelsEditor
-            mode={mode}
-            channelName={initial.name}
-            form={form}
-            blockedReason={baseInvalid
-              ? 'Enter a base URL first'
-              : keyInvalid ? 'Enter an API key first'
-              : storedKeyToNewBaseHost
-                ? 'The base URL host changed — tick “Replace the current key” and enter the key to fetch from a new host'
-                : undefined}
-            onChange={(models) => setForm((f) => ({ ...f, models }))}
-          />
-        </Field>
-
-        <Field
-          label="Pricing rule"
-          hint="How this channel is billed for the dashboard cost view. Manage rules on the Pricing page."
-        >
-          <select
-            className="select"
-            value={form.pricing}
-            onChange={(e) => setForm((f) => ({ ...f, pricing: e.target.value }))}
-            style={{ width: '100%' }}
-          >
-            <option value="">None (untracked)</option>
-            {rules.map((r) => (
-              <option key={r.name} value={r.name}>
-                {r.name} · {r.type === 'subscription' ? `subscription $${r.monthly_fee ?? 0}/mo` : 'pay-as-you-go'}
-              </option>
-            ))}
-          </select>
-          {form.pricing && !rules.some((r) => r.name === form.pricing) && (
-            <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 4 }}>
-              Rule "{form.pricing}" no longer exists — pick another or create it on the Pricing page.
-            </div>
-          )}
-        </Field>
-
-        <Field
-          label="Model mapping (optional)"
-          hint="Rewrites the model name before the request leaves for this channel. Exact match — no wildcards; unlisted models pass through untouched."
-        >
-          {form.model_map.length > 0 && (
-            <div
-              style={{
-                display: 'grid', gridTemplateColumns: '1fr 1fr 28px', gap: 8,
-                fontSize: 10, color: 'var(--muted)',
-                textTransform: 'uppercase', letterSpacing: '0.04em',
-                padding: '0 2px', marginBottom: 6,
-              }}
-            >
-              <span>Requested model</span><span>Upstream model</span><span />
-            </div>
-          )}
-          <div style={{ display: 'grid', gap: 8 }}>
-            {form.model_map.map((row, i) => {
-              const dupe = !!row.from.trim() && mapDupes.includes(row.from.trim())
-              return (
-                <div key={i} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 28px', gap: 8, alignItems: 'center' }}>
-                  <input
-                    className="input btn-sm"
-                    value={row.from}
-                    onChange={(e) => setMapRow(i, 'from', e.target.value)}
-                    placeholder="claude-sonnet-4"
-                    style={{
-                      height: 30, fontFamily: 'var(--font-mono)', fontSize: 12,
-                      borderColor: dupe ? 'var(--err)' : undefined,
-                    }}
-                  />
-                  <input
-                    className="input btn-sm"
-                    value={row.to}
-                    onChange={(e) => setMapRow(i, 'to', e.target.value)}
-                    placeholder="MiniMax-M2"
-                    style={{ height: 30, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                  />
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    title="Remove mapping"
-                    onClick={() => removeMapRow(i)}
-                    style={{ padding: 0, height: 30, color: 'var(--err)' }}
-                  >
-                    <Icon name="trash" size={12} />
-                  </button>
-                </div>
-              )
-            })}
           </div>
-          <button
-            className="btn btn-sm"
-            onClick={addMapRow}
-            style={{ marginTop: form.model_map.length > 0 ? 8 : 0 }}
-          >
-            <Icon name="plus" size={12} /> Add mapping
-          </button>
-          {mapDupes.length > 0 && (
-            <div style={{ fontSize: 11, color: 'var(--err)', marginTop: 6 }}>
-              Duplicate requested model: {mapDupes.join(', ')} — each one can map to a single upstream model.
+        </div>
+      }
+    >
+      <div className="channel-editor">
+        {error && <div className="channel-editor-error">{error}</div>}
+
+        {/* Section 1: Connection & Billing */}
+        <section className="channel-section" aria-label="Connection and billing">
+          <div className="channel-section-head">
+            <span className="channel-section-title">Connection &amp; Billing</span>
+            <span className="channel-section-sub">Upstream provider credentials, endpoints, and pricing rule.</span>
+          </div>
+
+          <div className="channel-form-grid">
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">Channel name</span>
+              </div>
+              <input
+                className="input"
+                value={form.name}
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                placeholder="e.g. openai-prod"
+                disabled={mode === 'edit'}
+                style={{ width: '100%' }}
+              />
+              {mode === 'edit' && (
+                <div className="channel-field-hint">Cannot be changed after creation.</div>
+              )}
+            </div>
+
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">Provider type</span>
+              </div>
+              <select
+                className="select"
+                value={form.provider_type}
+                onChange={(e) => handleProviderChange(e.target.value as ProviderType)}
+                style={{ width: '100%' }}
+              >
+                {PROVIDER_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+              <div className="channel-field-hint">Auto-fills default endpoints when selected.</div>
+            </div>
+
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">Base URL (OpenAI-compatible)</span>
+                {currentTemplate && (
+                  form.base_url !== currentTemplate.base_url ||
+                  form.anthropic_base_url !== (currentTemplate.anthropic_base_url ?? '')
+                ) && (
+                  <button type="button" className="channel-inline-link" onClick={applyDefaults}>
+                    Reset defaults
+                  </button>
+                )}
+              </div>
+              <input
+                className="input"
+                value={form.base_url}
+                onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
+                placeholder={currentTemplate?.base_url || 'https://api.example.com/v1'}
+                style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
+              />
+            </div>
+
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">Anthropic base URL (optional)</span>
+              </div>
+              <input
+                className="input"
+                value={form.anthropic_base_url}
+                onChange={(e) => setForm((f) => ({ ...f, anthropic_base_url: e.target.value }))}
+                placeholder={currentTemplate?.anthropic_base_url || 'https://api.example.com/anthropic'}
+                style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
+              />
+              <div className="channel-field-hint">Set if /v1/messages runs on a separate URL.</div>
+            </div>
+
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">{mode === 'edit' ? 'API key' : 'API key (upstream secret)'}</span>
+                {mode === 'edit' && (
+                  <label className="channel-key-rotate">
+                    <input
+                      type="checkbox"
+                      checked={!form.keep_existing_key}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          keep_existing_key: !e.target.checked,
+                          api_key: '',
+                        }))
+                      }
+                    />
+                    Replace key
+                  </label>
+                )}
+              </div>
+              {mode === 'edit' && form.keep_existing_key ? (
+                <div className="channel-key-keep-box">
+                  <span>••••••••••••••••</span>
+                  <span style={{ fontFamily: 'var(--font-sans)', fontSize: 11 }}>Stored key</span>
+                </div>
+              ) : (
+                <input
+                  className="input"
+                  type="password"
+                  value={form.api_key}
+                  onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value }))}
+                  placeholder="sk-…"
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
+                />
+              )}
+              {storedKeyToNewHost && (
+                <div className="channel-field-warn">
+                  Host changed — tick “Replace key” and enter the key to test or fetch.
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="channel-field-label-row">
+                <span className="channel-field-label">Pricing rule</span>
+              </div>
+              <select
+                className="select"
+                value={form.pricing}
+                onChange={(e) => setForm((f) => ({ ...f, pricing: e.target.value }))}
+                style={{ width: '100%' }}
+              >
+                <option value="">None (untracked)</option>
+                {rules.map((r) => (
+                  <option key={r.name} value={r.name}>
+                    {r.name} · {r.type === 'subscription' ? `subscription $${r.monthly_fee ?? 0}/mo` : 'pay-as-you-go'}
+                  </option>
+                ))}
+              </select>
+              {form.pricing && !rules.some((r) => r.name === form.pricing) && (
+                <div className="channel-field-warn">
+                  Rule "{form.pricing}" no longer exists — pick another on the Pricing page.
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Section 2: Unified Models & Mapping */}
+        <section className="channel-section" aria-label="Models and mapping">
+          <div className="channel-section-head">
+            <div>
+              <div className="channel-section-title-group">
+                <span className="channel-section-title">Models &amp; Mapping</span>
+                {form.rows.length === 0 ? (
+                  <span className="channel-pill is-warn">Required</span>
+                ) : (
+                  <span className={`channel-pill ${unverifiedRows.length > 0 ? 'is-warn' : 'is-ok'}`}>
+                    {form.rows.length} model{form.rows.length === 1 ? '' : 's'}
+                    {mappedCount > 0 ? ` · ${mappedCount} mapped` : ''}
+                  </span>
+                )}
+              </div>
+              <div className="channel-section-sub" style={{ marginTop: 2 }}>
+                Every channel must declare concrete model IDs. Fetch from upstream or verify manually via Test &amp; Add. Optionally rewrite the exposed model ID to a different upstream model.
+              </div>
+            </div>
+            <div className="channel-section-actions">
+              {testableUnverifiedRows.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={testingAny || !!testBlockedReason}
+                  title={testBlockedReason}
+                  onClick={() => void handleTestUnverified()}
+                >
+                  {batchTesting
+                    ? <span className="spinner" style={{ width: 12, height: 12 }} />
+                    : <Icon name="zap" size={12} />}
+                  {batchTesting ? 'Testing…' : `Test unverified (${testableUnverifiedRows.length})`}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={fetching || !!fetchBlockedReason}
+                title={fetchBlockedReason || 'Fetch available models from upstream /models'}
+                onClick={() => void fetchFromUpstream()}
+              >
+                {fetching
+                  ? <span className="spinner" style={{ width: 12, height: 12 }} />
+                  : <Icon name="download" size={12} />}
+                {fetching ? 'Fetching…' : 'Fetch /models'}
+              </button>
+            </div>
+          </div>
+
+          {fetchNotice && (
+            <div className={`channel-models-notice is-${fetchNotice.kind}`}>
+              <div>{fetchNotice.text}</div>
+              {fetchNotice.detail && (
+                <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 11, opacity: 0.9 }}>
+                  {fetchNotice.detail}
+                </div>
+              )}
             </div>
           )}
-          {mapDupes.length === 0 && hasIncompleteRow(form.model_map) && (
-            <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 6 }}>
-              Fill in both sides of every mapping, or remove the unfinished row.
+
+          {fetchedModels && fetchedModels.length > 0 && !pickerOpen && (
+            <div className="channel-models-picker-meta">
+              <span>Fetched {fetchedModels.length} models from upstream.</span>
+              <button type="button" className="channel-inline-link" onClick={() => setPickerOpen(true)}>
+                Show picker
+              </button>
             </div>
           )}
-        </Field>
+
+          {pickerOpen && fetchedModels && fetchedModels.length > 0 && (
+            <div className="channel-models-picker">
+              <div className="channel-models-picker-head">
+                <input
+                  className="input btn-sm"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={`Filter ${fetchedModels.length} fetched models…`}
+                  aria-label="Filter fetched models"
+                  style={{ flex: 1, minWidth: 180, height: 30, fontSize: 12 }}
+                />
+                <button
+                  type="button"
+                  className="channel-inline-link"
+                  onClick={() => setPickerOpen(false)}
+                >
+                  Hide
+                </button>
+              </div>
+              <div className="channel-models-picker-meta">
+                <span>Showing {filteredFetched.length} of {fetchedModels.length}</span>
+                <span className="channel-models-picker-actions">
+                  <button
+                    type="button"
+                    className="channel-inline-link"
+                    onClick={selectAllFiltered}
+                    disabled={filteredFetched.length === 0}
+                  >
+                    Select all
+                  </button>
+                  <button
+                    type="button"
+                    className="channel-inline-link"
+                    onClick={deselectAllFiltered}
+                    disabled={filteredFetched.length === 0}
+                  >
+                    Deselect all
+                  </button>
+                </span>
+              </div>
+              <div className="channel-models-list" role="group" aria-label="Available upstream models">
+                {filteredFetched.length === 0 ? (
+                  <div style={{ gridColumn: '1 / -1', padding: '12px 8px', fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
+                    No fetched models match “{search}”.
+                  </div>
+                ) : (
+                  filteredFetched.map((m) => (
+                    <label key={m} className="channel-models-option" title={m}>
+                      <input
+                        type="checkbox"
+                        checked={isUpstreamChecked(m)}
+                        onChange={() => toggleFetchedModel(m)}
+                      />
+                      <span>{m}</span>
+                    </label>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Manual add + live probe bar */}
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div className="channel-add-bar">
+              <input
+                className="input btn-sm"
+                value={addId}
+                onChange={(e) => { setAddId(e.target.value); setAddError(undefined) }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (!testingAny) void handleTestAndAdd()
+                  }
+                }}
+                placeholder="Model ID (exposed), e.g. claude-sonnet-4"
+                aria-label="Model ID to add"
+                style={{ width: '100%', height: 32, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+              />
+              <span className="channel-add-arrow" aria-hidden>→</span>
+              <input
+                className="input btn-sm"
+                value={addUpstream}
+                onChange={(e) => { setAddUpstream(e.target.value); setAddError(undefined) }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (!testingAny) void handleTestAndAdd()
+                  }
+                }}
+                placeholder="Upstream model (optional), e.g. MiniMax-M2"
+                aria-label="Upstream model ID"
+                list="channel-fetched-models"
+                style={{ width: '100%', height: 32, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleTestAndAdd()}
+                disabled={testingAny || !addId.trim()}
+                title={testBlockedReason || 'Verify with a 1-token test request (skipped if already in fetched /models) and add'}
+                style={{ height: 32, flexShrink: 0 }}
+              >
+                {testingKey === 'add'
+                  ? <span className="spinner" style={{ width: 12, height: 12 }} />
+                  : <Icon name="zap" size={12} />}
+                {testingKey === 'add' ? 'Testing…' : 'Test & Add'}
+              </button>
+            </div>
+            <datalist id="channel-fetched-models">
+              {(fetchedModels ?? []).map((m) => <option key={m} value={m} />)}
+            </datalist>
+            {addError && (
+              <div style={{ fontSize: 11, color: 'var(--err)' }}>{addError}</div>
+            )}
+          </div>
+
+          {/* Last probe result banner (collapsible debug exchange) */}
+          {lastProbe && (
+            <div className="channel-test-results" aria-live="polite">
+              {lastProbe.error && (
+                <div className="channel-test-row">
+                  <div className="channel-test-head">
+                    <span className="dot dot-err" />
+                    <strong style={{ fontFamily: 'var(--font-mono)' }}>{lastProbe.label}</strong>
+                  </div>
+                  <div className="channel-test-detail">{lastProbe.error}</div>
+                </div>
+              )}
+              {lastProbe.results?.map((r) => (
+                <div key={r.protocol} className="channel-test-row">
+                  <div className="channel-test-head">
+                    <span className={`dot ${OUTCOME_DOT[r.outcome]}`} />
+                    <strong>
+                      {form.provider_type === 'anthropic' && !form.anthropic_base_url.trim()
+                        ? 'Base URL'
+                        : PROTOCOL_LABEL[r.protocol]}
+                    </strong>
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--ink-2)' }}>
+                      {lastProbe.label}
+                    </span>
+                    <span className="channel-test-meta">
+                      {[
+                        r.kind === 'models' ? 'GET /models' : r.kind === 'chat' ? '1-token chat' : null,
+                        r.status ? `HTTP ${r.status}` : null,
+                        r.latency_ms !== undefined ? `${r.latency_ms} ms` : null,
+                      ].filter(Boolean).join(' · ')}
+                    </span>
+                  </div>
+                  <div className="channel-test-message">{r.message}</div>
+                  {r.detail && !r.debug?.error && <div className="channel-test-detail">{r.detail}</div>}
+                  {r.url && <div className="channel-test-url" title={r.url}>{r.url}</div>}
+                  {r.debug && <ProbeDebugView result={r} />}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Unified Models & Mapping table */}
+          {form.rows.length === 0 ? (
+            <div className="channel-models-empty">
+              No models configured yet. Click <strong>Fetch /models</strong> to pick from the upstream list, or enter a model ID above and click <strong>Test &amp; Add</strong>.
+            </div>
+          ) : (
+            <div className="channel-models-table-wrap">
+              <div className="channel-models-table-head">
+                <span>Model ID (exposed)</span>
+                <span />
+                <span>Upstream model (optional)</span>
+                <span>Status</span>
+                <span style={{ textAlign: 'right' }}>Actions</span>
+              </div>
+              <div className="channel-models-table-body">
+                {form.rows.map((row) => {
+                  const trimmedId = row.id.trim()
+                  const isDupe = !!trimmedId && duplicateIds.includes(trimmedId)
+                  const isGlob = !!trimmedId && isGlobPattern(trimmedId)
+                  const rowInvalid = !trimmedId || isDupe || isGlob
+                  const isTesting = testingKey === row.uid
+                  return (
+                    <div
+                      key={row.uid}
+                      className={`channel-model-row${rowInvalid || row.status === 'failed' ? ' is-err' : ''}`}
+                    >
+                      <input
+                        className="input btn-sm"
+                        value={row.id}
+                        onChange={(e) => updateRowId(row.uid, e.target.value)}
+                        placeholder="exposed-model-id"
+                        aria-label="Exposed model ID"
+                        style={{
+                          width: '100%',
+                          height: 30,
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 12,
+                          borderColor: rowInvalid ? 'var(--err)' : undefined,
+                        }}
+                      />
+                      <span className="channel-model-row-arrow" aria-hidden>→</span>
+                      <input
+                        className="input btn-sm"
+                        value={row.upstream}
+                        onChange={(e) => updateRowUpstream(row.uid, e.target.value)}
+                        placeholder="Same as model ID"
+                        aria-label="Upstream model ID"
+                        list="channel-fetched-models"
+                        style={{
+                          width: '100%',
+                          height: 30,
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 12,
+                        }}
+                      />
+                      <div>
+                        <StatusBadge row={row} />
+                      </div>
+                      <div className="channel-model-row-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          title={testBlockedReason || 'Test this model'}
+                          aria-label={`Test ${trimmedId || 'model'}`}
+                          disabled={testingAny || rowInvalid || !!testBlockedReason}
+                          onClick={() => void handleTestRow(row)}
+                        >
+                          {isTesting
+                            ? <span className="spinner" style={{ width: 11, height: 11 }} />
+                            : <Icon name="zap" size={12} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          title="Remove model"
+                          aria-label={`Remove ${trimmedId || 'model'}`}
+                          disabled={testingAny}
+                          onClick={() => removeRow(row.uid)}
+                          style={{ color: 'var(--err)' }}
+                        >
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {form.rows.length > 0 && (
+            <div className="channel-models-footer-note">
+              <span>
+                Exposed IDs are what clients request and what <code>/v1/models</code> returns. Leave upstream blank to pass through unchanged.
+              </span>
+              <button
+                type="button"
+                className="channel-inline-link"
+                disabled={testingAny}
+                onClick={() => setForm((f) => ({ ...f, rows: [] }))}
+              >
+                Clear all
+              </button>
+            </div>
+          )}
+        </section>
       </div>
     </Modal>
   )
+}
+
+function summarizeChannelModels(ch: AdminChannel): {
+  entries: { id: string; label: string; title: string; mapped: boolean }[]
+  total: number
+  mappedCount: number
+} {
+  const mapEntries = Object.entries(ch.model_map ?? {})
+  const mapByKey = new Map<string, string>(mapEntries)
+  const seen = new Set<string>()
+  const entries: { id: string; label: string; title: string; mapped: boolean }[] = []
+  let mappedCount = 0
+
+  for (const raw of ch.models ?? []) {
+    const id = raw.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const up = mapByKey.get(id)?.trim() ?? ''
+    if (up && up !== id) {
+      mappedCount += 1
+      entries.push({ id, label: `${id} → ${up}`, title: `${id} → ${up}`, mapped: true })
+    } else {
+      entries.push({ id, label: id, title: id, mapped: false })
+    }
+  }
+  for (const [rawId, rawUp] of mapEntries) {
+    const id = rawId.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const up = rawUp.trim()
+    if (up && up !== id) {
+      mappedCount += 1
+      entries.push({ id, label: `${id} → ${up}`, title: `${id} → ${up}`, mapped: true })
+    } else {
+      entries.push({ id, label: id, title: id, mapped: false })
+    }
+  }
+
+  return { entries, total: entries.length, mappedCount }
 }
 
 export default function ChannelsPage() {
@@ -1005,12 +1484,7 @@ export default function ChannelsPage() {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['channels'],
     queryFn: api.channels,
-    // `model_map` is keyed by arbitrary model names. React Query's structural
-    // sharing rebuilds cached objects by assignment, which silently drops a
-    // `__proto__` key on every refetch after the first — the form would then
-    // reopen without that row and save the mapping away. Keep the parsed
-    // response verbatim; this list is small, so the lost referential
-    // stability costs nothing.
+    // Keep parsed response verbatim so `__proto__` keys in `model_map` are never dropped.
     structuralSharing: false,
   })
   const { data: keysData } = useQuery({
@@ -1043,9 +1517,10 @@ export default function ChannelsPage() {
   const [pendingDelete, setPendingDelete] = useState<AdminChannel | null>(null)
   const [deleteError, setDeleteError] = useState<string | undefined>()
 
+  const totalModels = channels.reduce((sum, ch) => sum + summarizeChannelModels(ch).total, 0)
+  const missingModelsCount = channels.filter((ch) => summarizeChannelModels(ch).total === 0).length
+
   const invalidate = () => {
-    // Prefix match also covers ['channels','api_keys'], but be explicit so the
-    // masked-key column always refreshes after a mutation.
     void qc.invalidateQueries({ queryKey: ['channels'] })
     void qc.invalidateQueries({ queryKey: ['channels', 'api_keys'] })
   }
@@ -1093,7 +1568,6 @@ export default function ChannelsPage() {
   }
 
   function openCreate() {
-    // Pre-fill the default provider's endpoints from providers.json.
     const base = emptyForm()
     const tpl = templates.find((t) => t.provider_type === base.provider_type)
     setEditorMode('create')
@@ -1115,7 +1589,7 @@ export default function ChannelsPage() {
 
   function submitEditor(form: ChannelFormState) {
     setEditorError(undefined)
-    const modelMap = rowsToModelMap(form.model_map)
+    const { models, model_map } = rowsToPayload(form.rows)
     if (editorMode === 'create') {
       createMutation.mutate({
         name: form.name.trim(),
@@ -1123,14 +1597,17 @@ export default function ChannelsPage() {
         base_url: form.base_url.trim(),
         api_key: form.api_key,
         anthropic_base_url: form.anthropic_base_url.trim() || null,
-        model_map: Object.keys(modelMap).length ? modelMap : null,
-        models: form.models.length ? form.models : null,
+        models,
+        model_map: Object.keys(model_map).length ? model_map : null,
         pricing: form.pricing || null,
       })
     } else if (editingName) {
       const body: UpdateChannelRequest = {}
       const original = channels.find((c) => c.name === editingName)
-      if (!original) return
+      if (!original) {
+        setEditorError('Channel no longer exists — refresh the list and try again.')
+        return
+      }
       if (form.provider_type !== original.provider_type) body.provider_type = form.provider_type
       if (form.base_url.trim() !== original.base_url) body.base_url = form.base_url.trim()
       const newAnthropic = form.anthropic_base_url.trim() || null
@@ -1140,14 +1617,12 @@ export default function ChannelsPage() {
       if (!form.keep_existing_key && form.api_key) {
         body.api_key = form.api_key
       }
-      // null clears the map server-side; omitting the field leaves it untouched.
-      if (!sameModelMap(modelMap, original.model_map ?? {})) {
-        body.model_map = Object.keys(modelMap).length ? modelMap : null
+      if (!sameModelMap(model_map, original.model_map ?? {})) {
+        body.model_map = Object.keys(model_map).length ? model_map : null
       }
-      if (!sameStringList(form.models, original.models ?? [])) {
-        body.models = form.models.length ? form.models : null
+      if (!sameStringList(models, original.models ?? [])) {
+        body.models = models
       }
-      // '' from the dropdown means "untracked"; send it (empty clears on the server).
       if (form.pricing !== (original.pricing ?? '')) {
         body.pricing = form.pricing
       }
@@ -1179,12 +1654,18 @@ export default function ChannelsPage() {
         <div className="page-head channels-head">
           <div>
             <h1 className="page-title">Channels</h1>
-            <p className="page-sub">Manage upstream provider accounts and endpoints.</p>
+            <p className="page-sub">Manage upstream provider accounts, endpoints, and exposed models.</p>
           </div>
           {!isLoading && !error && channels.length > 0 && (
             <div className="channels-summary" aria-label="Channel summary">
               <span><strong>{channels.length}</strong> channels</span>
+              <span><strong>{totalModels}</strong> models</span>
               <span><strong>{channels.filter((c) => c.anthropic_base_url).length}</strong> dual protocol</span>
+              {missingModelsCount > 0 && (
+                <span className="channels-summary-warn">
+                  <strong>{missingModelsCount}</strong> missing models
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -1202,20 +1683,20 @@ export default function ChannelsPage() {
         )}
 
         {!isLoading && !error && (
-          <>
-            <div className="card" style={{ overflow: 'hidden' }}>
-              {channels.length === 0 ? (
-                <Empty
-                  icon="plug"
-                  title="No channels configured"
-                  sub="Click ‘New channel’ to connect an upstream LLM provider."
-                />
-              ) : (
-                <div className="channels-table-scroll" role="region" aria-label="Channels" tabIndex={0}>
+          <div className="card" style={{ overflow: 'hidden' }}>
+            {channels.length === 0 ? (
+              <Empty
+                icon="plug"
+                title="No channels configured"
+                sub="Click ‘New channel’ to connect an upstream LLM provider."
+              />
+            ) : (
+              <div className="channels-table-scroll" role="region" aria-label="Channels" tabIndex={0}>
                 <table className="table channels-table">
                   <colgroup>
                     <col className="channel-col-identity" />
-                    <col />
+                    <col className="channel-col-endpoints" />
+                    <col className="channel-col-models" />
                     <col className="channel-col-billing" />
                     <col className="channel-col-key" />
                     <col className="channel-col-actions" />
@@ -1224,6 +1705,7 @@ export default function ChannelsPage() {
                     <tr>
                       <th scope="col">Channel / Provider</th>
                       <th scope="col">Endpoints</th>
+                      <th scope="col">Models</th>
                       <th scope="col">Billing</th>
                       <th scope="col">API Key</th>
                       <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
@@ -1232,6 +1714,10 @@ export default function ChannelsPage() {
                   <tbody>
                     {channels.map((ch) => {
                       const masked = keyByName.get(ch.name)
+                      const summary = summarizeChannelModels(ch)
+                      const visibleModels = summary.entries.slice(0, 3)
+                      const hiddenCount = summary.total - visibleModels.length
+                      const allModelsTitle = summary.entries.map((e) => e.title).join('\n')
                       return (
                         <tr key={ch.name} className="row-hover">
                           <td>
@@ -1243,20 +1729,6 @@ export default function ChannelsPage() {
                                   <span>{ch.provider_type}</span>
                                   {ch.anthropic_base_url && (
                                     <span className="channel-dual" title="OpenAI-compatible and Anthropic endpoints">Dual</span>
-                                  )}
-                                  {(ch.models ?? []).length > 0 && (
-                                    <span
-                                      title={`Supported models\n${(ch.models ?? []).join('\n')}`}
-                                    >
-                                      {(ch.models ?? []).length} model{(ch.models ?? []).length === 1 ? '' : 's'}
-                                    </span>
-                                  )}
-                                  {Object.keys(ch.model_map ?? {}).length > 0 && (
-                                    <span
-                                      title={`Model mapping\n${Object.entries(ch.model_map ?? {}).map(([k, v]) => `${k} → ${v}`).join('\n')}`}
-                                    >
-                                      {Object.keys(ch.model_map ?? {}).length} mapped
-                                    </span>
                                   )}
                                 </div>
                               </div>
@@ -1271,6 +1743,30 @@ export default function ChannelsPage() {
                                 )}
                               </div>
                             ) : <span className="muted">—</span>}
+                          </td>
+                          <td>
+                            {summary.total === 0 ? (
+                              <span
+                                className="channel-table-model-missing"
+                                title="Legacy channel without declared model IDs. Edit to configure models."
+                              >
+                                <Icon name="alert" size={11} /> No models
+                              </span>
+                            ) : (
+                              <div className="channel-table-models" title={allModelsTitle}>
+                                {visibleModels.map((entry) => (
+                                  <span
+                                    key={entry.id}
+                                    className={`channel-table-model-pill${entry.mapped ? ' is-mapped' : ''}`}
+                                  >
+                                    {entry.label}
+                                  </span>
+                                ))}
+                                {hiddenCount > 0 && (
+                                  <span className="channel-table-model-more">+{hiddenCount}</span>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td>
                             {(() => {
@@ -1354,10 +1850,9 @@ export default function ChannelsPage() {
                     })}
                   </tbody>
                 </table>
-                </div>
-              )}
-            </div>
-          </>
+              </div>
+            )}
+          </div>
         )}
       </div>
 

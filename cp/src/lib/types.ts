@@ -403,7 +403,8 @@ export interface CreateChannelRequest {
   anthropic_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
-  models?: string[] | null
+  /** At least one concrete model ID is required. */
+  models: string[]
   /** Pricing rule name, or null/omitted for untracked. */
   pricing?: string | null
 }
@@ -472,8 +473,8 @@ export interface UpdateChannelRequest {
   anthropic_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
-  /** Omit to keep current; null or [] clears the list. */
-  models?: string[] | null
+  /** Omit to keep current (must already be non-empty); when supplied, must contain at least one concrete model ID. */
+  models?: string[]
   /** Omit to keep current; empty string clears it (untracked); a name sets it. */
   pricing?: string | null
 }
