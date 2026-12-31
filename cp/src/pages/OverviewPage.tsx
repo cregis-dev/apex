@@ -845,9 +845,10 @@ const KIND_FILL: Record<string, string> = {
 }
 
 function fmtShare(share: number): string {
-  if (share <= 0) return '0%'
-  if (share < 0.005) return '<1%'
-  return `${(share * 100).toFixed(share < 0.1 ? 1 : 0)}%`
+  if (!Number.isFinite(share) || share <= 0) return '0%'
+  if (share < 0.001) return '<0.1%'
+  if (share < 0.0995) return `${(share * 100).toFixed(1)}%`
+  return `${Math.round(share * 100)}%`
 }
 
 function SankeyDiagram({
@@ -855,15 +856,24 @@ function SankeyDiagram({
   weight,
   onSelectNode,
   onExpandKind,
+  onCollapseKind,
 }: {
   layout: SankeyLayout
   weight: 'requests' | 'tokens'
   onSelectNode: (kind: string, name: string) => void
   onExpandKind: (kind: TopologyKind) => void
+  onCollapseKind: (kind: TopologyKind) => void
 }) {
   const [hoverNode, setHoverNode] = useState<number | null>(null)
   const [hoverLink, setHoverLink] = useState<number | null>(null)
   const [tipPos, setTipPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [prevLayout, setPrevLayout] = useState(layout)
+
+  if (prevLayout !== layout) {
+    setPrevLayout(layout)
+    if (hoverNode !== null) setHoverNode(null)
+    if (hoverLink !== null) setHoverLink(null)
+  }
 
   const activeNodeIndex = hoverNode != null && hoverNode < layout.nodes.length ? hoverNode : null
   const activeLinkIndex = hoverLink != null && hoverLink < layout.links.length ? hoverLink : null
@@ -884,29 +894,82 @@ function SankeyDiagram({
   const maxTotal = Math.max(layout.maxLayerTotal, 1)
   const unitLabel = weight === 'requests' ? 'req' : 'tok'
 
+  const activateNode = (nd: SankeyLayout['nodes'][number]) => {
+    setHoverNode(null)
+    setHoverLink(null)
+    if (nd.isOthers) {
+      onExpandKind(nd.kind)
+    } else {
+      onSelectNode(nd.kind, nd.name)
+    }
+  }
+
   return (
     <div style={{ overflowX: 'auto' }}>
       <svg
+        role="img"
+        aria-label="Traffic topology Sankey diagram"
         width="100%"
         viewBox={`0 0 ${layout.width} ${layout.height}`}
         style={{ minWidth: 640, display: 'block' }}
       >
-        {layout.columns.map((col, depth) => (
-          <text
-            key={col.kind}
-            x={depth === 0 ? col.x : depth === 3 ? col.x + layout.nodeWidth : col.x + layout.nodeWidth / 2}
-            y={layout.headerY}
-            textAnchor={depth === 0 ? 'start' : depth === 3 ? 'end' : 'middle'}
-            fontSize={11}
-            fontWeight={600}
-            letterSpacing="0.06em"
-            fill="var(--muted)"
-          >
-            {col.header}
-          </text>
-        ))}
+        {layout.columns.map((col, depth) => {
+          const x = depth === 0 ? col.x : depth === 3 ? col.x + layout.nodeWidth : col.x + layout.nodeWidth / 2
+          const textAnchor = depth === 0 ? 'start' : depth === 3 ? 'end' : 'middle'
+          const isExpandedColumn = col.canFold && col.foldedCount === 0
+          if (isExpandedColumn) {
+            return (
+              <g
+                key={col.kind}
+                role="button"
+                tabIndex={0}
+                aria-label={`Collapse ${col.header.toLowerCase()} column`}
+                style={{ cursor: 'pointer' }}
+                onClick={() => onCollapseKind(col.kind)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    onCollapseKind(col.kind)
+                  }
+                }}
+              >
+                <text
+                  x={x}
+                  y={layout.headerY}
+                  textAnchor={textAnchor}
+                  fontSize={11}
+                  fontWeight={600}
+                  letterSpacing="0.06em"
+                  fill="var(--muted)"
+                >
+                  {col.header}
+                  <tspan fill="var(--brand-ink)" letterSpacing="0.02em">
+                    {' · fold'}
+                  </tspan>
+                </text>
+              </g>
+            )
+          }
+          return (
+            <text
+              key={col.kind}
+              x={x}
+              y={layout.headerY}
+              textAnchor={textAnchor}
+              fontSize={11}
+              fontWeight={600}
+              letterSpacing="0.06em"
+              fill="var(--muted)"
+            >
+              {col.header}
+            </text>
+          )
+        })}
 
         {layout.links.map((l) => {
+          const srcNode = layout.nodes[l.source]
+          const tgtNode = layout.nodes[l.target]
+          const linkKey = `${srcNode.kind}:${srcNode.isOthers ? '__others__' : srcNode.name}->${tgtNode.kind}:${tgtNode.isOthers ? '__others__' : tgtNode.name}`
           const rawOp = Math.max(0.18, Math.min(0.52, 0.16 + (l.weight / maxTotal) * 0.7))
           const baseOp = l.involvesOthers ? Math.min(0.36, rawOp * 0.85) : rawOp
           const dimmed =
@@ -917,7 +980,7 @@ function SankeyDiagram({
             (activeNodeIndex != null && (l.source === activeNodeIndex || l.target === activeNodeIndex))
           return (
             <path
-              key={l.index}
+              key={linkKey}
               d={l.path}
               fill={l.involvesOthers ? 'var(--muted)' : 'var(--brand)'}
               fillOpacity={dimmed ? 0.08 : highlighted ? 0.72 : baseOp}
@@ -933,23 +996,29 @@ function SankeyDiagram({
         })}
 
         {layout.nodes.map((nd) => {
+          const nodeKey = `${nd.kind}:${nd.isOthers ? '__others__' : nd.name}`
           const labelLeft = nd.depth === 3
           const lx = labelLeft ? nd.x - 6 : nd.x + layout.nodeWidth + 6
           const cy = nd.y + nd.h / 2
           const dimmed = activeNodeIndex != null && !connectedNodes.has(nd.index)
+          const ariaLabel = nd.isOthers
+            ? `Expand ${nd.members.length} other ${KIND_PLURAL[nd.kind]}`
+            : `Filter by ${nd.kind} ${nd.name}`
           return (
             <g
-              key={nd.index}
+              key={nodeKey}
+              role="button"
+              tabIndex={0}
+              aria-label={ariaLabel}
               style={{ cursor: 'pointer', opacity: dimmed ? 0.22 : 1, transition: 'opacity 140ms ease' }}
               onMouseEnter={(e) => { setHoverLink(null); setHoverNode(nd.index); setTipPos({ x: e.clientX, y: e.clientY }) }}
               onMouseMove={(e) => setTipPos({ x: e.clientX, y: e.clientY })}
               onMouseLeave={() => setHoverNode(null)}
-              onClick={() => {
-                if (nd.isOthers) {
-                  setHoverNode(null)
-                  onExpandKind(nd.kind)
-                } else {
-                  onSelectNode(nd.kind, nd.name)
+              onClick={() => activateNode(nd)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  activateNode(nd)
                 }
               }}
             >
@@ -972,7 +1041,7 @@ function SankeyDiagram({
               >
                 {nd.displayName}
                 {nd.isOthers && (
-                  <tspan fill="var(--muted-2)" fontSize={11}>
+                  <tspan fill="var(--muted)" fontSize={11}>
                     {` · ${fmtShare(nd.share)}`}
                   </tspan>
                 )}
@@ -986,8 +1055,8 @@ function SankeyDiagram({
         <div
           style={{
             position: 'fixed', zIndex: 900, pointerEvents: 'none',
-            left: Math.min(window.innerWidth - 260, Math.max(8, tipPos.x + 14)),
-            top: Math.min(window.innerHeight - (activeNode?.isOthers ? 240 : 100), Math.max(8, tipPos.y + 14)),
+            left: Math.max(8, Math.min(window.innerWidth - 260, tipPos.x + 14)),
+            top: Math.max(8, Math.min(window.innerHeight - (activeNode?.isOthers ? 240 : 120), tipPos.y + 14)),
             maxWidth: 248,
             background: 'var(--surface)', border: '1px solid var(--border-strong)',
             borderRadius: 'var(--r-md)', boxShadow: 'var(--shadow-md)', padding: '7px 10px', fontSize: 12,
@@ -1096,21 +1165,31 @@ function CompactTopology({
 
 function TopologySection({
   topology,
+  resetKey,
   onSelectNode,
 }: {
   topology: { nodes: TopologyNode[]; links: TopologyLink[]; flows: FlowSummary[]; render_mode: string }
+  resetKey?: string
   onSelectNode: (kind: string, name: string) => void
 }) {
   const hasGraph = topology.nodes.length > 0 && topology.links.length > 0
   const [view, setView] = useState<'sankey' | 'compact'>(topology.render_mode === 'summary' ? 'compact' : 'sankey')
   const [weight, setWeight] = useState<'requests' | 'tokens'>('requests')
   const [expandedKinds, setExpandedKinds] = useState<Set<TopologyKind>>(() => new Set())
+  const [prevResetKey, setPrevResetKey] = useState(resetKey)
+
+  if (prevResetKey !== resetKey) {
+    setPrevResetKey(resetKey)
+    if (expandedKinds.size > 0) setExpandedKinds(new Set())
+  }
 
   const sankeyLayout = useMemo(
     () => buildSankeyLayout(topology.nodes, topology.links, weight, expandedKinds),
     [topology.nodes, topology.links, weight, expandedKinds],
   )
-  const groupingMode: 'top' | 'all' = sankeyLayout.totalFoldedCount === 0 ? 'all' : 'top'
+  const anyExpanded = sankeyLayout.columns.some((c) => c.canFold && c.foldedCount === 0)
+  const groupingMode: 'top' | 'all' | '' =
+    sankeyLayout.totalFoldedCount === 0 ? 'all' : anyExpanded ? '' : 'top'
 
   if (!hasGraph && !topology.flows.length) return null
 
@@ -1123,7 +1202,7 @@ function TopologySection({
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {view === 'sankey' && hasGraph && sankeyLayout.hasFoldableColumns && (
-            <SegmentedControl
+            <SegmentedControl<'top' | 'all' | ''>
               ariaLabel="Topology grouping"
               value={groupingMode}
               onChange={(next) => setExpandedKinds(next === 'all' ? new Set(KIND_ORDER) : new Set())}
@@ -1162,6 +1241,13 @@ function TopologySection({
             weight={weight}
             onSelectNode={onSelectNode}
             onExpandKind={(kind) => setExpandedKinds((prev) => new Set(prev).add(kind))}
+            onCollapseKind={(kind) =>
+              setExpandedKinds((prev) => {
+                const next = new Set(prev)
+                next.delete(kind)
+                return next
+              })
+            }
           />
         </div>
       ) : (
@@ -1592,6 +1678,7 @@ export default function OverviewPage() {
               {/* Interactive Traffic Topology */}
               <TopologySection
                 topology={data.topology}
+                resetKey={searchParams.toString()}
                 onSelectNode={(kind, name) => {
                   if (kind === 'team') toggleFilter('team_id', name)
                   else if (kind === 'router') toggleFilter('router', name)

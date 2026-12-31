@@ -83,15 +83,51 @@ const MAX_VISIBLE_SLOTS = 8
 const MIN_KEEP = 4
 const MIN_SHARE_TO_KEEP = 0.015
 const MIN_FOLD_WHEN_UNDER_CAP = 3
-const MAX_LABEL_LEN = 22
+const MAX_LABEL_UNITS = 22
+const MAX_MIDDLE_LABEL_UNITS = 18
 
 const WIDTH = 960
 const NODE_W = 12
 const PAD = { top: 34, right: 18, bottom: 16, left: 18 }
 const HEADER_Y = 16
 
-function truncateLabel(s: string, maxLen = MAX_LABEL_LEN): string {
-  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s
+function safeNum(v: number): number {
+  return Number.isFinite(v) && v > 0 ? v : 0
+}
+
+function charDisplayWidth(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp >= 0x1f300
+  ) {
+    return 2
+  }
+  return 1
+}
+
+function truncateLabel(s: string, maxUnits = MAX_LABEL_UNITS): string {
+  const chars = Array.from(s)
+  let total = 0
+  for (const ch of chars) total += charDisplayWidth(ch)
+  if (total <= maxUnits) return s
+
+  let used = 0
+  let out = ''
+  const budget = Math.max(1, maxUnits - 1)
+  for (const ch of chars) {
+    const w = charDisplayWidth(ch)
+    if (used + w > budget) break
+    out += ch
+    used += w
+  }
+  return `${out}…`
 }
 
 function computeKeepCount(sortedWeights: number[], colTotal: number): number {
@@ -204,7 +240,7 @@ export function buildSankeyLayout(
   }
 
   const n = nodes.length
-  const linkWeight = (l: TopologyLink) => (weight === 'requests' ? l.value : l.total_tokens)
+  const linkWeight = (l: TopologyLink) => safeNum(weight === 'requests' ? l.value : l.total_tokens)
 
   const inWeight = new Array<number>(n).fill(0)
   const outWeight = new Array<number>(n).fill(0)
@@ -215,13 +251,15 @@ export function buildSankeyLayout(
 
   for (const l of links) {
     if (l.source < 0 || l.source >= n || l.target < 0 || l.target >= n) continue
+    const req = safeNum(l.value)
+    const tok = safeNum(l.total_tokens)
     const w = linkWeight(l)
     outWeight[l.source] += w
     inWeight[l.target] += w
-    outReq[l.source] += l.value
-    inReq[l.target] += l.value
-    outTok[l.source] += l.total_tokens
-    inTok[l.target] += l.total_tokens
+    outReq[l.source] += req
+    inReq[l.target] += req
+    outTok[l.source] += tok
+    inTok[l.target] += tok
   }
 
   const origVal = (i: number) => Math.max(inWeight[i], outWeight[i], 0)
@@ -269,6 +307,8 @@ export function buildSankeyLayout(
       foldedCount = tail.length
       totalFoldedCount += foldedCount
 
+      const labelMaxUnits = depth >= 2 ? MAX_MIDDLE_LABEL_UNITS : MAX_LABEL_UNITS
+
       for (const origIdx of head) {
         const gIdx = groupedDrafts.length
         origToGrouped[origIdx] = gIdx
@@ -276,7 +316,7 @@ export function buildSankeyLayout(
         const name = nodes[origIdx].name
         groupedDrafts.push({
           name,
-          displayName: truncateLabel(name),
+          displayName: truncateLabel(name, labelMaxUnits),
           kind,
           depth,
           isOthers: false,
@@ -321,6 +361,7 @@ export function buildSankeyLayout(
         directTok: tailTok,
       })
     } else {
+      const labelMaxUnits = depth >= 2 ? MAX_MIDDLE_LABEL_UNITS : MAX_LABEL_UNITS
       for (const origIdx of sorted) {
         const gIdx = groupedDrafts.length
         origToGrouped[origIdx] = gIdx
@@ -328,7 +369,7 @@ export function buildSankeyLayout(
         const name = nodes[origIdx].name
         groupedDrafts.push({
           name,
-          displayName: truncateLabel(name),
+          displayName: truncateLabel(name, labelMaxUnits),
           kind,
           depth,
           isOthers: false,
@@ -357,17 +398,19 @@ export function buildSankeyLayout(
     const gs = origToGrouped[l.source]
     const gt = origToGrouped[l.target]
     if (gs === undefined || gt === undefined || gs === gt) continue
+    const req = safeNum(l.value)
+    const tok = safeNum(l.total_tokens)
     const key = `${gs}->${gt}`
     const existing = aggMap.get(key)
     if (existing) {
-      existing.value += l.value
-      existing.total_tokens += l.total_tokens
+      existing.value += req
+      existing.total_tokens += tok
     } else {
       aggMap.set(key, {
         source: gs,
         target: gt,
-        value: l.value,
-        total_tokens: l.total_tokens,
+        value: req,
+        total_tokens: tok,
       })
     }
   }
@@ -512,6 +555,14 @@ export function buildSankeyLayout(
       path,
       involvesOthers: sp.isOthers || tp.isOthers,
     }
+  })
+
+  linkLayouts.sort((a, b) => {
+    if (a.involvesOthers !== b.involvesOthers) return a.involvesOthers ? -1 : 1
+    return a.source - b.source || a.target - b.target
+  })
+  linkLayouts.forEach((l, i) => {
+    l.index = i
   })
 
   return {
