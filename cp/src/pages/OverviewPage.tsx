@@ -11,6 +11,13 @@ import SegmentedControl from '../components/SegmentedControl.tsx'
 import { PageSkeleton } from '../components/Skeleton.tsx'
 import FiltersBar, { DEFAULT_FILTERS, RangePicker, filterValuesToParams, type FilterValues } from '../components/FiltersBar.tsx'
 import { api } from '../lib/api.ts'
+import {
+  buildSankeyLayout,
+  KIND_ORDER,
+  KIND_PLURAL,
+  type SankeyLayout,
+  type TopologyKind,
+} from '../lib/sankey.ts'
 import type {
   TrendPoint, TopologyNode, TopologyLink, FlowSummary,
   CostSection as CostSectionData, CostMemberItem, SubscriptionItem,
@@ -830,189 +837,145 @@ function PerformanceMatrixCard({
 }
 
 // ---------- Interactive Traffic Topology ----------
-const KIND_ORDER = ['team', 'router', 'channel', 'model'] as const
-const COLUMN_HEADERS = ['USERS', 'ROUTERS', 'CHANNELS', 'MODELS'] as const
 const KIND_FILL: Record<string, string> = {
   team: 'oklch(0.66 0.14 55)',
   router: 'oklch(0.62 0.14 48)',
   channel: 'oklch(0.58 0.13 42)',
   model: 'oklch(0.54 0.12 38)',
 }
-function depthOf(kind: string): number {
-  const i = KIND_ORDER.indexOf(kind as (typeof KIND_ORDER)[number])
-  return i < 0 ? 0 : i
+
+function fmtShare(share: number): string {
+  if (share <= 0) return '0%'
+  if (share < 0.005) return '<1%'
+  return `${(share * 100).toFixed(share < 0.1 ? 1 : 0)}%`
 }
 
 function SankeyDiagram({
-  nodes,
-  links,
+  layout,
   weight,
   onSelectNode,
+  onExpandKind,
 }: {
-  nodes: TopologyNode[]
-  links: TopologyLink[]
+  layout: SankeyLayout
   weight: 'requests' | 'tokens'
   onSelectNode: (kind: string, name: string) => void
+  onExpandKind: (kind: TopologyKind) => void
 }) {
   const [hoverNode, setHoverNode] = useState<number | null>(null)
   const [hoverLink, setHoverLink] = useState<number | null>(null)
   const [tipPos, setTipPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
 
-  const n = nodes.length
-  const W = 960
-  const NODE_W = 12
-  const PAD = { top: 28, right: 18, bottom: 14, left: 18 }
-  const GAP = 16
-
-  const linkWeight = (l: TopologyLink) => (weight === 'requests' ? l.value : l.total_tokens)
-  const inSum = new Array(n).fill(0)
-  const outSum = new Array(n).fill(0)
-  for (const l of links) {
-    const w = linkWeight(l)
-    outSum[l.source] += w
-    inSum[l.target] += w
-  }
-  const valOf = (i: number) => Math.max(inSum[i], outSum[i], 0)
-
-  const layers: number[][] = [[], [], [], []]
-  nodes.forEach((nd, i) => layers[depthOf(nd.kind)].push(i))
-
-  const layerTotals = layers.map((L) => L.reduce((s, i) => s + valOf(i), 0))
-  const maxTotal = Math.max(...layerTotals, 1)
-  const maxCount = Math.max(...layers.map((L) => L.length), 1)
-  const innerH = Math.max(220, Math.min(400, maxCount * 42 + GAP * Math.max(0, maxCount - 1)))
-  const scale = (innerH - GAP * Math.max(0, maxCount - 1)) / maxTotal
-  const H = innerH + PAD.top + PAD.bottom
-  const colX = (depth: number) =>
-    PAD.left + (W - PAD.left - PAD.right - NODE_W) * (depth / (KIND_ORDER.length - 1))
-
-  const pos = new Map<number, { x: number; y: number; h: number; depth: number }>()
-  layers.forEach((L, depth) => {
-    const sorted = [...L].sort((a, b) => valOf(b) - valOf(a) || nodes[a].name.localeCompare(nodes[b].name))
-    const layerH = sorted.reduce((s, i) => s + Math.max(8, valOf(i) * scale), 0) + GAP * Math.max(sorted.length - 1, 0)
-    let y = PAD.top + (innerH - layerH) / 2
-    for (const i of sorted) {
-      const h = Math.max(8, valOf(i) * scale)
-      pos.set(i, { x: colX(depth), y, h, depth })
-      y += h + GAP
-    }
-  })
-
-  const sourceMid = new Map<number, number>()
-  const targetMid = new Map<number, number>()
-  const bySource = new Map<number, number[]>()
-  const byTarget = new Map<number, number[]>()
-  links.forEach((l, idx) => {
-    ;(bySource.get(l.source) ?? bySource.set(l.source, []).get(l.source)!).push(idx)
-    ;(byTarget.get(l.target) ?? byTarget.set(l.target, []).get(l.target)!).push(idx)
-  })
-  for (const [s, arr] of bySource) {
-    arr.sort((a, b) => (pos.get(links[a].target)?.y ?? 0) - (pos.get(links[b].target)?.y ?? 0))
-    let cy = pos.get(s)?.y ?? 0
-    for (const idx of arr) {
-      const w = Math.max(1.5, linkWeight(links[idx]) * scale)
-      sourceMid.set(idx, cy + w / 2)
-      cy += w
-    }
-  }
-  for (const [t, arr] of byTarget) {
-    arr.sort((a, b) => (pos.get(links[a].source)?.y ?? 0) - (pos.get(links[b].source)?.y ?? 0))
-    let cy = pos.get(t)?.y ?? 0
-    for (const idx of arr) {
-      const w = Math.max(1.5, linkWeight(links[idx]) * scale)
-      targetMid.set(idx, cy + w / 2)
-      cy += w
-    }
-  }
+  const activeNodeIndex = hoverNode != null && hoverNode < layout.nodes.length ? hoverNode : null
+  const activeLinkIndex = hoverLink != null && hoverLink < layout.links.length ? hoverLink : null
+  const activeNode = activeNodeIndex != null ? layout.nodes[activeNodeIndex] : null
+  const activeLink = activeLinkIndex != null ? layout.links[activeLinkIndex] : null
 
   const connectedNodes = new Set<number>()
-  if (hoverNode != null) {
-    connectedNodes.add(hoverNode)
-    for (const l of links) {
-      if (l.source === hoverNode || l.target === hoverNode) {
+  if (activeNodeIndex != null) {
+    connectedNodes.add(activeNodeIndex)
+    for (const l of layout.links) {
+      if (l.source === activeNodeIndex || l.target === activeNodeIndex) {
         connectedNodes.add(l.source)
         connectedNodes.add(l.target)
       }
     }
   }
-  const activeLink = hoverLink != null ? links[hoverLink] : null
-  const activeNode = hoverNode != null ? nodes[hoverNode] : null
+
+  const maxTotal = Math.max(layout.maxLayerTotal, 1)
   const unitLabel = weight === 'requests' ? 'req' : 'tok'
 
   return (
     <div style={{ overflowX: 'auto' }}>
-      <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ minWidth: 640, display: 'block' }}>
-        {COLUMN_HEADERS.map((label, depth) => (
+      <svg
+        width="100%"
+        viewBox={`0 0 ${layout.width} ${layout.height}`}
+        style={{ minWidth: 640, display: 'block' }}
+      >
+        {layout.columns.map((col, depth) => (
           <text
-            key={label}
-            x={colX(depth) + NODE_W / 2}
-            y={16}
+            key={col.kind}
+            x={depth === 0 ? col.x : depth === 3 ? col.x + layout.nodeWidth : col.x + layout.nodeWidth / 2}
+            y={layout.headerY}
             textAnchor={depth === 0 ? 'start' : depth === 3 ? 'end' : 'middle'}
             fontSize={11}
             fontWeight={600}
             letterSpacing="0.06em"
             fill="var(--muted)"
           >
-            {label}
+            {col.header}
           </text>
         ))}
 
-        {links.map((l, idx) => {
-          const sp = pos.get(l.source)
-          const tp = pos.get(l.target)
-          if (!sp || !tp) return null
-          const x0 = sp.x + NODE_W
-          const y0 = sourceMid.get(idx) ?? sp.y
-          const x1 = tp.x
-          const y1 = targetMid.get(idx) ?? tp.y
-          const mx = (x0 + x1) / 2
-          const w = Math.max(1.5, linkWeight(l) * scale)
-          const baseOp = Math.max(0.18, Math.min(0.52, 0.16 + (linkWeight(l) / maxTotal) * 0.7))
-          const dimmed = (hoverNode != null && l.source !== hoverNode && l.target !== hoverNode) || (hoverLink != null && hoverLink !== idx)
-          const highlighted = hoverLink === idx || (hoverNode != null && (l.source === hoverNode || l.target === hoverNode))
+        {layout.links.map((l) => {
+          const rawOp = Math.max(0.18, Math.min(0.52, 0.16 + (l.weight / maxTotal) * 0.7))
+          const baseOp = l.involvesOthers ? Math.min(0.36, rawOp * 0.85) : rawOp
+          const dimmed =
+            (activeNodeIndex != null && l.source !== activeNodeIndex && l.target !== activeNodeIndex) ||
+            (activeLinkIndex != null && activeLinkIndex !== l.index)
+          const highlighted =
+            activeLinkIndex === l.index ||
+            (activeNodeIndex != null && (l.source === activeNodeIndex || l.target === activeNodeIndex))
           return (
             <path
-              key={idx}
-              d={`M${x0},${y0} C${mx},${y0} ${mx},${y1} ${x1},${y1}`}
-              fill="none"
-              stroke="var(--brand)"
-              strokeOpacity={dimmed ? 0.08 : highlighted ? 0.75 : baseOp}
-              strokeWidth={w}
-              style={{ transition: 'stroke-opacity 140ms ease' }}
-              onMouseEnter={(e) => { setHoverLink(idx); setTipPos({ x: e.clientX, y: e.clientY }) }}
+              key={l.index}
+              d={l.path}
+              fill={l.involvesOthers ? 'var(--muted)' : 'var(--brand)'}
+              fillOpacity={dimmed ? 0.08 : highlighted ? 0.72 : baseOp}
+              stroke="transparent"
+              strokeWidth={4}
+              pointerEvents="all"
+              style={{ transition: 'fill-opacity 140ms ease' }}
+              onMouseEnter={(e) => { setHoverNode(null); setHoverLink(l.index); setTipPos({ x: e.clientX, y: e.clientY }) }}
               onMouseMove={(e) => setTipPos({ x: e.clientX, y: e.clientY })}
               onMouseLeave={() => setHoverLink(null)}
             />
           )
         })}
 
-        {nodes.map((nd, i) => {
-          const p = pos.get(i)
-          if (!p) return null
-          const labelLeft = p.depth === 3
-          const lx = labelLeft ? p.x - 6 : p.x + NODE_W + 6
-          const cy = p.y + p.h / 2
-          const dimmed = hoverNode != null && !connectedNodes.has(i)
+        {layout.nodes.map((nd) => {
+          const labelLeft = nd.depth === 3
+          const lx = labelLeft ? nd.x - 6 : nd.x + layout.nodeWidth + 6
+          const cy = nd.y + nd.h / 2
+          const dimmed = activeNodeIndex != null && !connectedNodes.has(nd.index)
           return (
             <g
-              key={i}
+              key={nd.index}
               style={{ cursor: 'pointer', opacity: dimmed ? 0.22 : 1, transition: 'opacity 140ms ease' }}
-              onMouseEnter={(e) => { setHoverNode(i); setTipPos({ x: e.clientX, y: e.clientY }) }}
+              onMouseEnter={(e) => { setHoverLink(null); setHoverNode(nd.index); setTipPos({ x: e.clientX, y: e.clientY }) }}
               onMouseMove={(e) => setTipPos({ x: e.clientX, y: e.clientY })}
               onMouseLeave={() => setHoverNode(null)}
-              onClick={() => onSelectNode(nd.kind, nd.name)}
+              onClick={() => {
+                if (nd.isOthers) {
+                  setHoverNode(null)
+                  onExpandKind(nd.kind)
+                } else {
+                  onSelectNode(nd.kind, nd.name)
+                }
+              }}
             >
-              <rect x={p.x} y={p.y} width={NODE_W} height={p.h} rx={2} fill={KIND_FILL[nd.kind] ?? 'var(--brand)'} />
+              <rect
+                x={nd.x}
+                y={nd.y}
+                width={layout.nodeWidth}
+                height={nd.h}
+                rx={2}
+                fill={nd.isOthers ? 'var(--muted-2)' : (KIND_FILL[nd.kind] ?? 'var(--brand)')}
+              />
               <text
                 x={lx}
                 y={cy + 4}
                 textAnchor={labelLeft ? 'end' : 'start'}
                 fontSize={12}
                 fontWeight={500}
-                fill="var(--ink)"
+                fill={nd.isOthers ? 'var(--muted)' : 'var(--ink)'}
                 style={{ paintOrder: 'stroke', stroke: 'var(--surface)', strokeWidth: 3 }}
               >
-                {nd.name}
+                {nd.displayName}
+                {nd.isOthers && (
+                  <tspan fill="var(--muted-2)" fontSize={11}>
+                    {` · ${fmtShare(nd.share)}`}
+                  </tspan>
+                )}
               </text>
             </g>
           )
@@ -1023,24 +986,53 @@ function SankeyDiagram({
         <div
           style={{
             position: 'fixed', zIndex: 900, pointerEvents: 'none',
-            left: Math.min(window.innerWidth - 220, Math.max(8, tipPos.x + 14)),
-            top: Math.min(window.innerHeight - 90, Math.max(8, tipPos.y + 14)),
+            left: Math.min(window.innerWidth - 260, Math.max(8, tipPos.x + 14)),
+            top: Math.min(window.innerHeight - (activeNode?.isOthers ? 240 : 100), Math.max(8, tipPos.y + 14)),
+            maxWidth: 248,
             background: 'var(--surface)', border: '1px solid var(--border-strong)',
             borderRadius: 'var(--r-md)', boxShadow: 'var(--shadow-md)', padding: '7px 10px', fontSize: 12,
           }}
         >
-          {activeNode && (
+          {activeNode && !activeNode.isOthers && (
             <>
-              <div style={{ fontWeight: 600 }}>{activeNode.name}</div>
+              <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>{activeNode.name}</div>
               <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--muted)' }}>
-                {activeNode.kind} · {fmt(valOf(hoverNode!))} {unitLabel}
+                {activeNode.kind} · {fmt(activeNode.value)} {unitLabel} ({fmtShare(activeNode.share)})
               </div>
               <div style={{ fontSize: 11, color: 'var(--brand-ink)', marginTop: 2 }}>Click to cross-filter</div>
             </>
           )}
+          {activeNode && activeNode.isOthers && (
+            <>
+              <div style={{ fontWeight: 600 }}>
+                {activeNode.members.length} other {KIND_PLURAL[activeNode.kind]}
+              </div>
+              <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--muted)' }}>
+                {fmt(activeNode.value)} {unitLabel} ({fmtShare(activeNode.share)})
+              </div>
+              <div style={{ borderTop: '1px solid var(--border)', margin: '6px 0', paddingTop: 5, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {activeNode.members.slice(0, 6).map((m) => (
+                  <div key={m.name} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 11 }}>
+                    <span className="ellipsis" style={{ color: 'var(--ink-2)' }}>{m.name}</span>
+                    <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--muted)', flexShrink: 0 }}>
+                      {fmt(m.weight)} {unitLabel}
+                    </span>
+                  </div>
+                ))}
+                {activeNode.members.length > 6 && (
+                  <div style={{ fontSize: 11, color: 'var(--muted-2)' }}>
+                    +{activeNode.members.length - 6} more
+                  </div>
+                )}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--brand-ink)', marginTop: 2 }}>Click to expand</div>
+            </>
+          )}
           {!activeNode && activeLink && (
             <>
-              <div style={{ fontWeight: 500 }}>{nodes[activeLink.source].name} → {nodes[activeLink.target].name}</div>
+              <div style={{ fontWeight: 500, wordBreak: 'break-word' }}>
+                {layout.nodes[activeLink.source].name} → {layout.nodes[activeLink.target].name}
+              </div>
               <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--muted)' }}>
                 {fmt(activeLink.value)} req · {fmt(activeLink.total_tokens)} tok
               </div>
@@ -1112,6 +1104,13 @@ function TopologySection({
   const hasGraph = topology.nodes.length > 0 && topology.links.length > 0
   const [view, setView] = useState<'sankey' | 'compact'>(topology.render_mode === 'summary' ? 'compact' : 'sankey')
   const [weight, setWeight] = useState<'requests' | 'tokens'>('requests')
+  const [expandedKinds, setExpandedKinds] = useState<Set<TopologyKind>>(() => new Set())
+
+  const sankeyLayout = useMemo(
+    () => buildSankeyLayout(topology.nodes, topology.links, weight, expandedKinds),
+    [topology.nodes, topology.links, weight, expandedKinds],
+  )
+  const groupingMode: 'top' | 'all' = sankeyLayout.totalFoldedCount === 0 ? 'all' : 'top'
 
   if (!hasGraph && !topology.flows.length) return null
 
@@ -1123,6 +1122,17 @@ function TopologySection({
           <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 8 }}>hover to trace · click node to filter</span>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {view === 'sankey' && hasGraph && sankeyLayout.hasFoldableColumns && (
+            <SegmentedControl
+              ariaLabel="Topology grouping"
+              value={groupingMode}
+              onChange={(next) => setExpandedKinds(next === 'all' ? new Set(KIND_ORDER) : new Set())}
+              options={[
+                { value: 'top', label: 'Top' },
+                { value: 'all', label: 'All' },
+              ]}
+            />
+          )}
           <SegmentedControl
             ariaLabel="Topology weight"
             value={weight}
@@ -1147,7 +1157,12 @@ function TopologySection({
       </div>
       {view === 'sankey' && hasGraph ? (
         <div style={{ padding: '12px 16px' }}>
-          <SankeyDiagram nodes={topology.nodes} links={topology.links} weight={weight} onSelectNode={onSelectNode} />
+          <SankeyDiagram
+            layout={sankeyLayout}
+            weight={weight}
+            onSelectNode={onSelectNode}
+            onExpandKind={(kind) => setExpandedKinds((prev) => new Set(prev).add(kind))}
+          />
         </div>
       ) : (
         <CompactTopology flows={topology.flows} weight={weight} onSelectNode={onSelectNode} />
