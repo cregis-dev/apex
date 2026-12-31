@@ -11,6 +11,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.16.0] - 2026-12-31
+
+Adds reusable rate-limit & daily/monthly quota policies, streaming telemetry
+analytics, a redesigned dual-theme Control Plane UI, and security hardening.
+
+### Added
+- **Reusable rate-limit & quota policies (`limit_policies`).** Added
+  `/admin/limit-policies` CRUD, default/group/user bindings, built-in starter
+  templates (`init-templates`), and a 7-day dry-run simulator (#82). Supports
+  daily (`RPD`/`TPD`) and monthly (`RPMo`/`TPMo`) quotas with `Warn` (shadow)
+  and `Enforce` modes, plus `user override > user policy > group policy >
+  default policy` precedence.
+- **Streaming telemetry & analytics.** Added SQLite telemetry columns
+  (`is_stream`, `ttft_ms`, `total_latency_ms`, `upstream_model`, `protocol`,
+  `endpoint`, `attempt_count`) with idempotent migrations (#82). Captures real
+  TTFT across OpenAI Chat Completions, OpenAI Responses API, Anthropic, and
+  Gemini streams, end-to-end latency, decode TPS, and cache-inclusive tokens.
+- **Enhanced Dashboard & Request Detail Drawer.** Added full-width switchable
+  **Performance Matrix** (`By Channel` | `By Model`), **Error Breakdown**,
+  interactive **Trend Explorer** (`5m` buckets for `1h`), `GET /api/dashboard/records/:id`,
+  and a unified `<RequestDetailDrawer />` across Overview, Live Tail, and
+  Records (#82).
+
+### Changed
+- **Control Plane UI redesign.** Introduced Warm Light and Warm Charcoal Dark
+  dual themes with anti-FOUC bootstrap, collapsible/responsive sidebar with
+  mobile drawer clearance and `Escape` dismiss, `⌘K` Command Palette, compact
+  single-line `FilterBar` with `+ Filter` popover and `RangePicker`
+  (`1h`/`24h`/`7d`/`30d`), URL-as-single-source-of-truth filter sync, and
+  harmonized styling across all 13 Control Plane pages and Auth screens (#82).
+- **Safe quota accounting.** Introduced a single-shot `Drop`-guarded
+  `QuotaReservation` that locks reservation `(day_key, month_key)` to prevent
+  double-refunds across retry/fallback, leaks on early rejections, and
+  midnight/month rollover misattribution (#82).
+- **Validation & performance.** Enforced `load_config` policy reference checks,
+  reserved policy name guards, strict negative/integer validation on backend
+  and frontend forms, `ConfirmDialog` for policy deletion, and
+  `tokio::task::spawn_blocking` on heavy policy list/simulation queries (#82).
+
+### Security
+- Hardened inbound/outbound header sanitization, unified constant-time API key
+  comparisons, redacted URI query-string secrets in `Request Received` pipeline
+  logs, enforced atomic `0600` config saves, neutralized CSV formula injection
+  in `RecordsPage` export, and replaced raw internal dashboard `500` error
+  bodies with generic JSON errors (#82).
+
 ## [0.15.0] - 2026-12-24
 
 Adds one-click user API key rotation and channel-level supported model
