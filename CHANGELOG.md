@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.17.1] - 2027-01-01
+
+Refactors the Control Plane **Models** page to list concrete models configured
+on channels instead of router glob patterns.
+
+### Changed
+- **Concrete channel-first Models catalog.** Reworked `cp/src/pages/ModelsPage.tsx`
+  and added `cp/src/pages/ModelsPage.css` (#87) to aggregate concrete model IDs
+  from each channel's `models` and `model_map` keys (merging case-insensitively
+  to avoid double-counting analytics), with a first-match-aware fallback for
+  legacy channels without explicit `models`.
+- **Router lookup, filters, and responsive table layout.** Added a deterministic,
+  ReDoS-safe glob matcher mirroring Rust `glob::Pattern` (0.3.3) and
+  `activeRuleChannels` parity with `order_channels` / `proxy.rs` (#87). Unified
+  `Unrouted` status across the header summary, table, and filters; added search
+  plus Channel, Router (`router:*` / `unrouted`), and Status filters with
+  stale-value protection; switched `Trend` / `Status` column sizing to avoid
+  clipping and added `:focus-visible` styling on the table scroll container.
+
 ## [0.17.0] - 2027-01-01
 
 Requires concrete channel models, stabilizes `/models` with deterministic
