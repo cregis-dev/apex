@@ -11,6 +11,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.17.0] - 2027-01-01
+
+Requires concrete channel models, stabilizes `/models` with deterministic
+config-driven resolution and single-model lookup, unifies the Channel Models &
+Mapping editor, and merges long-tail nodes in the Traffic Topology Sankey view.
+
+### Added
+- **Single-model lookup & deterministic `/models` API.** Replaced
+  usage-history and random-LB resolution with pure, config-driven
+  `resolve_authorized_models` backed by a precomputed `ChannelModelIndex` (#84).
+  Added `GET /v1/models/*model_id` and `GET /models/*model_id` (supporting slash
+  IDs such as `openai/gpt-4o`), and exempted `GET`/`HEAD` requests on `/models`,
+  `/v1/models`, `/models/*`, and `/v1/models/*` from team rate limiting.
+- **Long-tail merging & interactive expansion in Traffic Topology Sankey.**
+  Extracted pure layout and grouping logic into `cp/src/lib/sankey.ts` (#85).
+  Each column caps at 8 visible slots (keeping at least the top 4 and folding
+  tail nodes below 1.5% share into a single `+{N} others` node) with
+  re-aggregated ribbons for both `By Requests` and `By Tokens`, hover member
+  breakdown tooltips, per-column expand/`fold` controls, and a `Top` / `All`
+  toggle.
+
+### Changed
+- **Mandatory channel models & unified Models & Mapping editor.**
+  `POST /admin/channels` and `PATCH /admin/channels/:name` now require at least
+  one concrete (non-glob) model ID, while legacy on-disk `config.json` files
+  without `models` remain loadable at startup (#84). `normalize_model_map`
+  validates keys/values and drops no-op identity mappings, pure-Anthropic
+  channel probes hit only `POST /v1/messages`, and CLI `channel add/update`
+  supports `--model`. The Control Plane Channel editor adds a 2-column
+  **Connection & Billing** layout, a unified **Models & Mapping** table, a
+  searchable `Fetch /models` picker, and a `Test & Add` probe flow with inline
+  failure diagnostics, plus a `Models` column on the Channels table.
+
+### Fixed
+- **Sankey layout overflow, ribbon protrusion, and state hygiene.** Replaced
+  the clamped 400px SVG height with piecewise-linear `solveColumnScale` and
+  dynamic height so columns clear headers and never clip at the bottom (#85).
+  Clamped filled ribbons (`allocateIntervals`) flush inside source and target
+  node bars, added CJK/emoji-safe width-aware label truncation and keyboard
+  accessibility (`role="button"`, `Enter`/`Space`), aligned percentage
+  formatting (`fmtShare`), and reset expanded columns on filter/range changes.
+
 ## [0.16.0] - 2026-12-31
 
 Adds reusable rate-limit & daily/monthly quota policies, streaming telemetry
