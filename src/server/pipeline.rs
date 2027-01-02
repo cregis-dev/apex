@@ -18,8 +18,9 @@ use crate::gemini_compat::gemini_replay_missing_signature;
 use crate::middleware::auth::TeamContext;
 use crate::middleware::compliance::OriginalModelName;
 use crate::middleware::policy::{EffectiveTpmLimit, EstimatedTokens};
-use crate::providers::{RouteKind, prepare_request};
-use crate::usage::{Attribution, TelemetryContext};
+use crate::providers::{RouteKind, channel_supports_responses, prepare_request};
+use crate::responses_state::validate_response_id;
+use crate::usage::{Attribution, ResponseRouteHook, TelemetryContext};
 
 use super::auth::enforce_global_key;
 use super::errors::{format_error_chain, protocol_error_response};
@@ -364,11 +365,34 @@ pub(super) async fn process_request(
         .filter(|profiling| profiling.enabled && profiling.hash_requests)
         .and_then(|_| crate::request_hash::request_hash(&bytes));
 
-    // Conversation fingerprint — the stable prefix (`system` + first message)
-    // that identifies a multi-turn conversation. Computed for every request so
-    // usage rows can be grouped by session regardless of routing config; session
-    // affinity reuses this same value when a matched rule opts in (see below).
-    let session_key = crate::request_hash::session_key(&bytes);
+    // Conversation fingerprint — the stable prefix (`system` + first message,
+    // or Responses `instructions` + `input` / `previous_response_id`) that
+    // identifies a multi-turn conversation. Computed for every request so usage
+    // rows can be grouped by session regardless of routing config; session
+    // affinity reuses this same value when a matched rule opts in.
+    let mut session_key = crate::request_hash::session_key(&bytes);
+
+    // For stateful Responses follow-ups (`previous_response_id`), check which
+    // channel originally produced that response so we keep routing pinned there
+    // (and inherit the originating conversation's session key).
+    let prev_response_route = if matches!(route, RouteKind::OpenaiResponses) {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|json| {
+                json.get("previous_response_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .and_then(|prev_id| state.response_routes.lookup(&team_id, &prev_id))
+    } else {
+        None
+    };
+    if let Some(prev) = &prev_response_route
+        && let Some(prev_session) = &prev.session_key
+    {
+        session_key = Some(prev_session.clone());
+    }
 
     let router_name = match resolve_router_name(
         &state,
@@ -407,9 +431,21 @@ pub(super) async fn process_request(
         model_name_str,
         session_key.as_deref(),
     );
+    if let Some(prev) = &prev_response_route
+        && let Some(pos) = channels.iter().position(|c| c.name == prev.channel)
+        && pos > 0
+    {
+        let pinned = channels.remove(pos);
+        channels.insert(0, pinned);
+        tracing::info!(
+            "Responses Affinity: Pinned previous_response_id to channel '{}'",
+            channels[0].name
+        );
+    }
 
     let route_label = match route {
         RouteKind::Openai => "openai",
+        RouteKind::OpenaiResponses => "openai_responses",
         RouteKind::Anthropic => "anthropic",
         RouteKind::GeminiNative => "gemini_native",
     };
@@ -504,6 +540,22 @@ pub(super) async fn process_request(
     while index < channels.len() {
         let channel = channels[index];
         tracing::Span::current().record("channel_name", &channel.name);
+
+        if matches!(route, RouteKind::OpenaiResponses) && !channel_supports_responses(channel) {
+            let message = format!(
+                "Channel '{}' ({:?}) does not support the OpenAI Responses API for same-protocol forwarding. Configure 'responses_base_url' on the channel or route this model to a Responses-capable channel.",
+                channel.name, channel.provider_type
+            );
+            tracing::warn!("Request Rejected: {}", message);
+            return attribution.reject(
+                &state,
+                route,
+                channel,
+                fallback_triggered,
+                StatusCode::BAD_REQUEST,
+                &message,
+            );
+        }
 
         if matches!(route, RouteKind::GeminiNative)
             && channel.provider_type != crate::config::ProviderType::Gemini
@@ -691,6 +743,18 @@ pub(super) async fn process_request(
                                 .wrap_response(team_id.clone(), effective_bytes.clone(), response)
                                 .await;
                         }
+                        let should_record_response_route =
+                            matches!(route, RouteKind::OpenaiResponses)
+                                && matches!(path.as_str(), "/v1/responses" | "/responses");
+                        let response_route_hook =
+                            should_record_response_route.then(|| ResponseRouteHook {
+                                store: state.response_routes.clone(),
+                                team_id: team_id.clone(),
+                                router: router_name.clone(),
+                                channel: channel.name.clone(),
+                                model: model_name_str.to_string(),
+                                session_key: session_key.clone(),
+                            });
                         let wrapped = crate::usage::wrap_response_with_telemetry(
                             response,
                             route,
@@ -704,6 +768,8 @@ pub(super) async fn process_request(
                                 request_start: Some(start),
                                 upstream_model: effective_model.clone(),
                                 attempt_count: total_attempts,
+                                response_route_hook,
+                                skip_token_usage: false,
                             },
                         )
                         .await;
@@ -1260,6 +1326,8 @@ pub(super) async fn process_gemini_native_direct_pass(
             request_start: Some(start),
             upstream_model: Some(routing_model.clone()),
             attempt_count: 1,
+            response_route_hook: None,
+            skip_token_usage: false,
         },
     )
     .await;
@@ -1269,6 +1337,309 @@ pub(super) async fn process_gemini_native_direct_pass(
         !crate::usage::is_upstream_body_error_response(&wrapped),
     );
     wrapped
+}
+
+/// Forward stateful Responses sub-resource calls (`GET/DELETE /v1/responses/:id`,
+/// `POST /v1/responses/:id/cancel`, `GET /v1/responses/:id/input_items`) directly
+/// to the originating channel recorded under `(team_id, response_id)`.
+pub(super) async fn process_openai_responses_item(
+    state: Arc<AppState>,
+    req: Request<Body>,
+    response_id: String,
+) -> Response<Body> {
+    let route = RouteKind::OpenaiResponses;
+    let route_label = "openai_responses";
+
+    if let Err(msg) = validate_response_id(&response_id) {
+        return protocol_error_response(route, StatusCode::BAD_REQUEST, msg);
+    }
+
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers.clone();
+    let client_info = crate::utils::classify_client(&headers);
+    let request_id = request_id_from_parts(&parts);
+    let team_id = parts
+        .extensions
+        .get::<TeamContext>()
+        .map(|ctx| ctx.team_id.clone())
+        .unwrap_or_else(|| "global".to_string());
+    let config = state.config.read().unwrap().clone();
+
+    if parts.extensions.get::<TeamContext>().is_none()
+        && let Err(resp) = enforce_global_key(&config, &headers)
+    {
+        return resp;
+    }
+
+    let Some(record) = state.response_routes.lookup(&team_id, &response_id) else {
+        return protocol_error_response(
+            route,
+            StatusCode::NOT_FOUND,
+            "Response not found or expired in gateway route cache",
+        );
+    };
+
+    if let Some(ctx) = parts.extensions.get::<TeamContext>() {
+        let Some(team) = config.teams.iter().find(|t| t.id == ctx.team_id) else {
+            return protocol_error_response(route, StatusCode::UNAUTHORIZED, "Team not found");
+        };
+        if !team.policy.allowed_routers.contains(&record.router) {
+            return protocol_error_response(
+                route,
+                StatusCode::FORBIDDEN,
+                "Router not allowed by team policy",
+            );
+        }
+        if !team.policy.is_model_allowed(&record.model) {
+            return protocol_error_response(
+                route,
+                StatusCode::FORBIDDEN,
+                "Model not allowed by team policy",
+            );
+        }
+    }
+
+    let Some(channel) = config.channels.iter().find(|c| c.name == record.channel) else {
+        return protocol_error_response(
+            route,
+            StatusCode::BAD_GATEWAY,
+            "Originating channel for this response is no longer configured",
+        );
+    };
+
+    if !channel_supports_responses(channel) {
+        return protocol_error_response(
+            route,
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Channel '{}' ({:?}) does not support the OpenAI Responses API",
+                channel.name, channel.provider_type
+            ),
+        );
+    }
+
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            return protocol_error_response(route, StatusCode::BAD_REQUEST, &err.to_string());
+        }
+    };
+
+    let estimated_tokens = parts
+        .extensions
+        .get::<EstimatedTokens>()
+        .map(|e| e.0)
+        .unwrap_or(0);
+    let tpm_limit = parts
+        .extensions
+        .get::<EffectiveTpmLimit>()
+        .map(|e| e.0)
+        .unwrap_or_else(|| {
+            config
+                .teams
+                .iter()
+                .find(|t| t.id == team_id)
+                .and_then(|t| config.resolve_effective_limit(t).tpm)
+        });
+    let quota_reservation = parts
+        .extensions
+        .get::<Arc<crate::middleware::ratelimit::QuotaReservation>>()
+        .cloned();
+    let endpoint = Some(format!("{} {}", parts.method, parts.uri.path()));
+    let attribution = Attribution {
+        request_id,
+        team_id: team_id.clone(),
+        router_name: record.router.clone(),
+        matched_rule: Some("response_id".to_string()),
+        model: record.model.clone(),
+        route_label,
+        endpoint: endpoint.clone(),
+        client_info,
+        session_key: record.session_key.clone(),
+        req_hash: None,
+        team_rate_limiter: Some(state.team_rate_limiter.clone()),
+        quota_reservation,
+        tpm_limit,
+        estimated_tokens,
+    };
+
+    tracing::Span::current().record("router_name", &record.router);
+    tracing::Span::current().record("channel_name", &channel.name);
+
+    state
+        .metrics
+        .request_total
+        .with_label_values(&[route_label, &record.router])
+        .inc();
+    state.database.log_request(route_label, &record.router);
+
+    if !state.rate_limiter.check(&channel.provider_type) {
+        return attribution.reject(
+            &state,
+            route,
+            channel,
+            false,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limited",
+        );
+    }
+
+    let path = parts.uri.path().to_string();
+    let query = parts.uri.query().map(|s| s.to_string());
+    let prepared = match prepare_request(
+        &state.providers,
+        channel,
+        route,
+        &channel.base_url,
+        &path,
+        query.as_deref(),
+        &headers,
+        &bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return protocol_error_response(route, StatusCode::BAD_REQUEST, &err.to_string());
+        }
+    };
+
+    let start = std::time::Instant::now();
+    let req_built = match state
+        .client
+        .request(parts.method.clone(), prepared.url)
+        .headers(prepared.headers)
+        .body(prepared.body)
+        .build()
+    {
+        Ok(req) => req,
+        Err(err) => {
+            return protocol_error_response(
+                route,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err.to_string(),
+            );
+        }
+    };
+
+    let header_timeout = header_timeout_for(&config.global.timeouts, channel);
+    let resp_result = match header_timeout {
+        Some(budget) => match tokio::time::timeout(budget, state.client.execute(req_built)).await {
+            Ok(res) => res.map_err(|err| format_error_chain(&err)),
+            Err(_) => Err(format!(
+                "timed out waiting for upstream response headers after {}ms",
+                budget.as_millis()
+            )),
+        },
+        None => state
+            .client
+            .execute(req_built)
+            .await
+            .map_err(|err| format_error_chain(&err)),
+    };
+
+    let resp = match resp_result {
+        Ok(resp) => resp,
+        Err(message) => {
+            state
+                .access_audit
+                .audit(&channel.provider_type, route, false);
+            attribution.log_failure(
+                &state.usage_logger,
+                &channel.name,
+                None,
+                false,
+                StatusCode::BAD_GATEWAY,
+                &message,
+                None,
+                None,
+            );
+            return protocol_error_response(route, StatusCode::BAD_GATEWAY, &message);
+        }
+    };
+
+    let elapsed = start.elapsed().as_millis() as f64;
+    state
+        .metrics
+        .upstream_latency_ms
+        .with_label_values(&[route_label, &record.router, &channel.name])
+        .observe(elapsed);
+    state
+        .database
+        .log_latency(route_label, &record.router, &channel.name, elapsed);
+
+    let status = resp.status();
+    if !status.is_success() {
+        state
+            .access_audit
+            .audit(&channel.provider_type, route, false);
+        state
+            .metrics
+            .error_total
+            .with_label_values(&[route_label, &record.router])
+            .inc();
+        state.database.log_error(route_label, &record.router);
+        let provider_trace_id = provider_trace_id_from_headers(resp.headers());
+        let response_headers = resp.headers().clone();
+        let error_body_bytes = resp.bytes().await.unwrap_or_default();
+        let stored_error_body =
+            truncate_for_storage(&String::from_utf8_lossy(&error_body_bytes), 4000);
+        let fail_telemetry = UsageTelemetry {
+            is_stream: false,
+            ttft_ms: None,
+            total_latency_ms: Some(start.elapsed().as_millis() as f64),
+            upstream_model: None,
+            protocol: Some(route_label.to_string()),
+            endpoint,
+            attempt_count: 1,
+        };
+        attribution.log_failure_with_telemetry(
+            &state.usage_logger,
+            &channel.name,
+            Some(elapsed),
+            false,
+            status,
+            status
+                .canonical_reason()
+                .unwrap_or("upstream request failed"),
+            provider_trace_id.as_deref(),
+            Some(stored_error_body.as_str()),
+            &fail_telemetry,
+        );
+        return response_from_upstream_bytes(status, &response_headers, error_body_bytes);
+    }
+
+    if parts.method == axum::http::Method::DELETE {
+        state.response_routes.remove(&team_id, &response_id);
+    }
+
+    state
+        .access_audit
+        .audit(&channel.provider_type, route, true);
+    let adapter = state.providers.adapter_for(channel, route);
+    let response = adapter.handle_response(
+        route,
+        resp,
+        response_timeouts_for(&config.global.timeouts, channel),
+    );
+    crate::usage::wrap_response_with_telemetry(
+        response,
+        route,
+        &attribution,
+        channel.name.clone(),
+        state.usage_logger.clone(),
+        state.metrics.clone(),
+        Some(elapsed),
+        false,
+        TelemetryContext {
+            request_start: Some(start),
+            upstream_model: None,
+            attempt_count: 1,
+            response_route_hook: None,
+            // Sub-resource reads/cancels return already-billed `usage` snapshots;
+            // skip token extraction so we never double-charge records or quotas.
+            skip_token_usage: true,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

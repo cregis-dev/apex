@@ -37,6 +37,7 @@ pub(crate) async fn handle_admin_channels(
                 "provider_type": channel.provider_type,
                 "base_url": channel.base_url,
                 "anthropic_base_url": channel.anthropic_base_url,
+                "responses_base_url": channel.responses_base_url,
                 "model_map": channel.model_map,
                 "models": channel.models,
                 "pricing": channel.pricing
@@ -77,6 +78,8 @@ struct CreateChannelRequest {
     #[serde(default)]
     anthropic_base_url: Option<String>,
     #[serde(default)]
+    responses_base_url: Option<String>,
+    #[serde(default)]
     headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     model_map: Option<std::collections::HashMap<String, String>>,
@@ -101,6 +104,9 @@ struct UpdateChannelRequest {
     /// `Some(None)` clears the anthropic URL; `Some(Some(_))` sets it.
     #[serde(default, deserialize_with = "deserialize_optional_optional_string")]
     anthropic_base_url: Option<Option<String>>,
+    /// `Some(None)` clears the Responses API URL; `Some(Some(_))` sets it.
+    #[serde(default, deserialize_with = "deserialize_optional_optional_string")]
+    responses_base_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional_str_map")]
     headers: Option<Option<std::collections::HashMap<String, String>>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional_str_map")]
@@ -254,6 +260,7 @@ fn channel_json_response(channel: &crate::config::Channel) -> serde_json::Value 
         "provider_type": channel.provider_type,
         "base_url": channel.base_url,
         "anthropic_base_url": channel.anthropic_base_url,
+        "responses_base_url": channel.responses_base_url,
         "model_map": channel.model_map,
         "models": channel.models,
         "pricing": channel.pricing,
@@ -350,6 +357,10 @@ pub(crate) async fn handle_admin_create_channel(
             .anthropic_base_url
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        responses_base_url: payload
+            .responses_base_url
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         headers: payload.headers,
         model_map,
         models: Some(models),
@@ -371,6 +382,11 @@ pub(crate) async fn handle_admin_create_channel(
         }
         if let Some(ref anthropic_url) = new_channel.anthropic_base_url
             && let Err(msg) = crate::utils::validate_upstream_url(anthropic_url, block_private)
+        {
+            return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+        }
+        if let Some(ref responses_url) = new_channel.responses_base_url
+            && let Err(msg) = crate::utils::validate_upstream_url(responses_url, block_private)
         {
             return Err(error_response(StatusCode::BAD_REQUEST, &msg));
         }
@@ -453,6 +469,17 @@ pub(crate) async fn handle_admin_update_channel(
                 return Err(error_response(StatusCode::BAD_REQUEST, &msg));
             }
             channel.anthropic_base_url = normalized;
+        }
+        if let Some(responses) = payload.responses_base_url {
+            let normalized = responses
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if let Some(ref responses_url) = normalized
+                && let Err(msg) = crate::utils::validate_upstream_url(responses_url, block_private)
+            {
+                return Err(error_response(StatusCode::BAD_REQUEST, &msg));
+            }
+            channel.responses_base_url = normalized;
         }
         if let Some(headers) = payload.headers {
             channel.headers = headers;

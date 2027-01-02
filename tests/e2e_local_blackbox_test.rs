@@ -720,6 +720,7 @@ APEX_UPSTREAM_1_MODEL=reload-primary-model
         base_url: second_upstream.base_url(),
         api_key: String::new(),
         anthropic_base_url: None,
+        responses_base_url: None,
         headers: None,
         model_map: Some(std::collections::HashMap::from([(
             "apex-test-chat".to_string(),

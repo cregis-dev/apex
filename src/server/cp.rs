@@ -32,10 +32,22 @@ struct CpProviderFile {
 
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 struct CpProviderTemplate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
     provider_type: String,
     base_url: String,
     #[serde(default)]
     anthropic_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    responses_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supports_responses: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 fn load_cp_provider_templates() -> Vec<CpProviderTemplate> {

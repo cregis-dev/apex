@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod providers;
 pub mod request_hash;
+pub mod responses_state;
 pub mod router_selector;
 pub mod server;
 pub mod usage;

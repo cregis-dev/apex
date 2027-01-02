@@ -16,14 +16,34 @@ use tokio_stream::StreamExt;
 use url::Url;
 
 /// Represents the kind of route or protocol expected by the client.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteKind {
-    /// Client expects OpenAI format
+    /// Client expects OpenAI Chat Completions / Embeddings / Completions format
     Openai,
+    /// Client expects OpenAI Responses API format (`/v1/responses*`)
+    OpenaiResponses,
     /// Client expects Anthropic format
     Anthropic,
     /// Client expects Gemini native REST payloads and responses
     GeminiNative,
+}
+
+/// Whether `channel` can forward OpenAI Responses API traffic on the same
+/// protocol. An explicit `responses_base_url` always opts the channel in;
+/// otherwise pure non-OpenAI adapters (`anthropic`, `gemini`, `jina`) are
+/// rejected instead of silently translating or hitting a wrong upstream path.
+pub fn channel_supports_responses(channel: &Channel) -> bool {
+    if channel
+        .responses_base_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    !matches!(
+        channel.provider_type,
+        ProviderType::Anthropic | ProviderType::Gemini | ProviderType::Jina
+    )
 }
 
 /// Timeouts guarding the upstream response body.
@@ -148,7 +168,10 @@ impl ProviderRegistry {
         adapters.insert(ProviderType::CustomDual, Box::new(CustomDualAdapter));
 
         // Providers that support both protocols
-        adapters.insert(ProviderType::Deepseek, Box::new(DualProtocolAdapter::new()));
+        adapters.insert(
+            ProviderType::Deepseek,
+            Box::new(DualProtocolAdapter::for_deepseek()),
+        );
         adapters.insert(ProviderType::Moonshot, Box::new(DualProtocolAdapter::new()));
         adapters.insert(ProviderType::Minimax, Box::new(DualProtocolAdapter::new()));
         adapters.insert(ProviderType::Ollama, Box::new(OllamaAdapter));
@@ -197,10 +220,10 @@ pub fn prepare_request(
         return prepare_gemini_native_request(channel, base_url, path, query, headers, body);
     }
 
-    let base_url = if matches!(route, RouteKind::Anthropic) {
-        channel.anthropic_base_url.as_deref().unwrap_or(base_url)
-    } else {
-        base_url
+    let base_url = match route {
+        RouteKind::Anthropic => channel.anthropic_base_url.as_deref().unwrap_or(base_url),
+        RouteKind::OpenaiResponses => channel.responses_base_url.as_deref().unwrap_or(base_url),
+        RouteKind::Openai | RouteKind::GeminiNative => base_url,
     };
     let adapter = registry.adapter_for(channel, route);
     let normalized_path = path.trim_start_matches('/').to_string();
@@ -482,18 +505,19 @@ fn build_url_for_route(
         path.trim_start_matches('/')
     };
 
-    // For OpenAI protocol, if base_url already ends with any API version segment
+    // For OpenAI / Responses protocols, if base_url already ends with any API version segment
     // (e.g. /v1, /v2, /plan/v3/, /api/paas/v4, /v1beta), do not append another /v1.
     // For other protocols, deduplicate exact /v1 or /v1beta prefixes.
-    let path = if matches!(route, RouteKind::Openai) && has_version_suffix {
-        path.strip_prefix("v1/").unwrap_or(path)
-    } else if base_trimmed_path.ends_with("/v1") && path.starts_with("v1/") {
-        &path[3..]
-    } else if base_trimmed_path.ends_with("/v1beta") && path.starts_with("v1beta/") {
-        &path[7..]
-    } else {
-        path
-    };
+    let path =
+        if matches!(route, RouteKind::Openai | RouteKind::OpenaiResponses) && has_version_suffix {
+            path.strip_prefix("v1/").unwrap_or(path)
+        } else if base_trimmed_path.ends_with("/v1") && path.starts_with("v1/") {
+            &path[3..]
+        } else if base_trimmed_path.ends_with("/v1beta") && path.starts_with("v1beta/") {
+            &path[7..]
+        } else {
+            path
+        };
     let path = if path.contains("://") {
         path
     } else {
@@ -564,15 +588,20 @@ fn openai_compatible_body(
     body: &Bytes,
     model_map: &Option<HashMap<String, String>>,
 ) -> Bytes {
+    if matches!(route, RouteKind::OpenaiResponses) {
+        // OpenAI Responses API rejects `stream_options.include_usage` (HTTP 400);
+        // usage is delivered natively in `response.completed`.
+        return apply_model_map(body, model_map);
+    }
     let mapped = if matches!(route, RouteKind::Anthropic) {
         let body = convert_anthropic_to_openai(body);
         apply_model_map(&body, model_map)
     } else {
         apply_model_map(body, model_map)
     };
-    // The mapped body is always OpenAI-format here (native, or converted from
-    // Anthropic). OpenAI-compatible upstreams only emit a terminal `usage` chunk
-    // on streamed responses when the request opts in via
+    // The mapped body is always OpenAI Chat format here (native, or converted
+    // from Anthropic). OpenAI-compatible upstreams only emit a terminal `usage`
+    // chunk on streamed responses when the request opts in via
     // `stream_options.include_usage`, so inject it or usage accounting reads 0.
     ensure_openai_stream_usage(&mapped)
 }
@@ -779,7 +808,7 @@ impl ProviderAdapter for CustomDualAdapter {
                     headers.insert(name, value);
                 }
             }
-            RouteKind::Openai | RouteKind::GeminiNative => {
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => {
                 apply_bearer_auth(headers, api_key, "authorization")
             }
         }
@@ -805,11 +834,15 @@ impl ProviderAdapter for AnthropicAdapter {
 
     fn apply_auth_headers(
         &self,
-        _route: RouteKind,
+        route: RouteKind,
         headers: &mut HeaderMap,
         api_key: &str,
         _base_url: &str,
     ) {
+        if matches!(route, RouteKind::OpenaiResponses) {
+            apply_bearer_auth(headers, api_key, "authorization");
+            return;
+        }
         apply_bearer_auth(headers, api_key, "x-api-key");
         if !headers.contains_key("anthropic-version")
             && let Ok(name) = HeaderName::from_bytes(b"anthropic-version")
@@ -825,6 +858,9 @@ struct GeminiAdapter;
 
 impl ProviderAdapter for GeminiAdapter {
     fn map_path(&self, route: RouteKind, base_url: &str, path: &str) -> String {
+        if matches!(route, RouteKind::OpenaiResponses) {
+            return path.to_string();
+        }
         let normalized = match route {
             RouteKind::Anthropic => "chat/completions".to_string(),
             _ => {
@@ -858,6 +894,9 @@ impl ProviderAdapter for GeminiAdapter {
         body: &Bytes,
         model_map: &Option<HashMap<String, String>>,
     ) -> Bytes {
+        if matches!(route, RouteKind::OpenaiResponses) {
+            return apply_model_map(body, model_map);
+        }
         let mapped = if matches!(route, RouteKind::Anthropic) {
             let body = convert_anthropic_to_openai(body);
             apply_model_map(&body, model_map)
@@ -999,7 +1038,7 @@ impl ProviderAdapter for OllamaAdapter {
                     headers.insert(name, value);
                 }
             }
-            RouteKind::Openai | RouteKind::GeminiNative => {
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => {
                 apply_bearer_auth(headers, api_key, "authorization")
             }
         }
@@ -1013,6 +1052,9 @@ impl ProviderAdapter for OllamaAdapter {
 struct DualProtocolAdapter {
     openai: OpenAiAdapter,
     anthropic: AnthropicAdapter,
+    /// DeepSeek's native Responses endpoint is `/responses` (without `/v1`)
+    /// when `base_url` carries no API version suffix (e.g. `https://api.deepseek.com`).
+    strip_v1_for_responses: bool,
 }
 
 impl DualProtocolAdapter {
@@ -1020,6 +1062,15 @@ impl DualProtocolAdapter {
         Self {
             openai: OpenAiAdapter,
             anthropic: AnthropicAdapter,
+            strip_v1_for_responses: false,
+        }
+    }
+
+    fn for_deepseek() -> Self {
+        Self {
+            openai: OpenAiAdapter,
+            anthropic: AnthropicAdapter,
+            strip_v1_for_responses: true,
         }
     }
 
@@ -1035,7 +1086,7 @@ impl DualProtocolAdapter {
                     base.to_string()
                 }
             }
-            RouteKind::Openai | RouteKind::GeminiNative => {
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => {
                 if let Some(prefix) = base.strip_suffix("/anthropic") {
                     format!("{}/v1", prefix)
                 } else {
@@ -1050,12 +1101,22 @@ impl ProviderAdapter for DualProtocolAdapter {
     fn map_path(&self, route: RouteKind, base_url: &str, path: &str) -> String {
         let target_base = self.resolve_target_url(route, base_url);
 
-        let suffix = match route {
+        let mut suffix = match route {
             RouteKind::Anthropic => self.anthropic.map_path(route, &target_base, path),
-            RouteKind::Openai | RouteKind::GeminiNative => {
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => {
                 self.openai.map_path(route, &target_base, path)
             }
         };
+
+        if matches!(route, RouteKind::OpenaiResponses)
+            && self.strip_v1_for_responses
+            && !Url::parse(&target_base)
+                .ok()
+                .is_some_and(|u| base_url_has_version_suffix(&u))
+            && let Some(stripped) = suffix.strip_prefix("v1/")
+        {
+            suffix = stripped.to_string();
+        }
 
         // If we modified the base URL, we must return an absolute URL to override the original base
         if target_base != base_url.trim_end_matches('/') {
@@ -1104,7 +1165,7 @@ impl ProviderAdapter for DualProtocolAdapter {
         // Use native adapter for the route
         match route {
             RouteKind::Anthropic => self.anthropic.transform_body(route, body, model_map),
-            RouteKind::Openai | RouteKind::GeminiNative => {
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => {
                 self.openai.transform_body(route, body, model_map)
             }
         }
@@ -1121,7 +1182,7 @@ impl ProviderAdapter for DualProtocolAdapter {
             RouteKind::Anthropic => self
                 .anthropic
                 .apply_auth_headers(route, headers, api_key, base_url),
-            RouteKind::Openai | RouteKind::GeminiNative => self
+            RouteKind::Openai | RouteKind::OpenaiResponses | RouteKind::GeminiNative => self
                 .openai
                 .apply_auth_headers(route, headers, api_key, base_url),
         }
@@ -1251,6 +1312,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1303,6 +1365,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1336,6 +1399,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1384,6 +1448,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://api.example.com/anthropic".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1431,6 +1496,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://api.example.com/anthropic".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1468,6 +1534,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1568,6 +1635,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1606,6 +1674,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1636,6 +1705,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1669,6 +1739,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1703,6 +1774,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1742,6 +1814,7 @@ mod tests {
             base_url: "https://dashscope.example.com/compatible-mode/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1779,6 +1852,7 @@ mod tests {
             base_url: "https://dashscope.example.com/compatible-mode/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1817,6 +1891,7 @@ mod tests {
             base_url: "https://agg.example.com/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://agg.example.com/anthropic".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1853,6 +1928,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai/".to_string(),
             api_key: "gemini-key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1900,6 +1976,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             api_key: "gemini-key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: Some(model_map),
             models: None,
@@ -1937,6 +2014,7 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
             api_key: "gemini-key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -1974,6 +2052,7 @@ mod tests {
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://openrouter.ai/api".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2020,6 +2099,7 @@ mod tests {
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://openrouter.ai/api".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2055,6 +2135,7 @@ mod tests {
             base_url: "https://api.z.ai/api/coding/paas/v4".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://api.z.ai/api/anthropic".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2095,6 +2176,7 @@ mod tests {
             base_url: "https://api.z.ai/api/coding/paas/v4".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("https://api.z.ai/api/anthropic".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2144,6 +2226,7 @@ mod tests {
             base_url: "http://localhost:11434".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("http://localhost:11434".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2187,6 +2270,7 @@ mod tests {
             base_url: "http://localhost:11434".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: Some("http://localhost:11434".to_string()),
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2233,6 +2317,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2256,6 +2341,7 @@ mod tests {
             base_url: "https://example.com".to_string(),
             api_key: "".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: Some(extra),
             model_map: None,
             models: None,
@@ -2297,6 +2383,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 api_key: "key".to_string(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 headers: None,
                 model_map: None,
                 models: None,
@@ -2350,6 +2437,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 api_key: "key".to_string(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 headers: None,
                 model_map: None,
                 models: None,
@@ -2439,6 +2527,7 @@ mod tests {
             base_url: "https://api.minimax.io/anthropic".to_string(),
             api_key: "key".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -2499,6 +2588,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             api_key: "sk-upstream".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: Some(extra),
             model_map: None,
             models: None,
@@ -2548,5 +2638,186 @@ mod tests {
         assert!(should_forward_response_header(&HeaderName::from_static(
             "content-type"
         )));
+    }
+
+    #[test]
+    fn responses_route_never_injects_stream_options_across_adapters() {
+        let registry = ProviderRegistry::new();
+        let headers = HeaderMap::new();
+        let stream_body = Bytes::from(r#"{"model":"gpt-5","input":"hi","stream":true}"#);
+
+        for (pt, base_url) in [
+            (ProviderType::Openai, "https://api.openai.com/v1"),
+            (ProviderType::CustomDual, "https://api.example.com/v1"),
+            (ProviderType::Openrouter, "https://openrouter.ai/api/v1"),
+            (ProviderType::Ollama, "http://localhost:11434"),
+            (ProviderType::Deepseek, "https://api.deepseek.com"),
+            (ProviderType::Moonshot, "https://api.moonshot.ai/v1"),
+            (ProviderType::Minimax, "https://api.minimax.io/v1"),
+            (ProviderType::Zai, "https://api.z.ai/api/coding/paas/v4"),
+        ] {
+            let channel = Channel {
+                name: "c".to_string(),
+                provider_type: pt.clone(),
+                base_url: base_url.to_string(),
+                api_key: "sk-test".to_string(),
+                anthropic_base_url: None,
+                responses_base_url: None,
+                headers: None,
+                model_map: None,
+                models: None,
+                timeouts: None,
+                pricing: None,
+            };
+            let prepared = prepare_request(
+                &registry,
+                &channel,
+                RouteKind::OpenaiResponses,
+                &channel.base_url,
+                "/v1/responses",
+                None,
+                &headers,
+                &stream_body,
+            )
+            .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+            assert!(
+                json.get("stream_options").is_none(),
+                "adapter {pt:?} must NOT inject stream_options on /v1/responses"
+            );
+            assert!(
+                prepared.headers.get("authorization").is_some(),
+                "adapter {pt:?} must send Bearer Authorization on /v1/responses"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_base_url_overrides_and_deepseek_strips_v1() {
+        let registry = ProviderRegistry::new();
+        let headers = HeaderMap::new();
+        let body = Bytes::from(r#"{"model":"glm-5.4","input":"hi"}"#);
+
+        // Z.AI with dedicated responses_base_url
+        let zai = Channel {
+            name: "zai".to_string(),
+            provider_type: ProviderType::Zai,
+            base_url: "https://api.z.ai/api/coding/paas/v4".to_string(),
+            api_key: "sk-test".to_string(),
+            anthropic_base_url: Some("https://api.z.ai/api/anthropic".to_string()),
+            responses_base_url: Some("https://api.z.ai/api/v1".to_string()),
+            headers: None,
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+        let prepared = prepare_request(
+            &registry,
+            &zai,
+            RouteKind::OpenaiResponses,
+            &zai.base_url,
+            "/v1/responses",
+            None,
+            &headers,
+            &body,
+        )
+        .unwrap();
+        assert_eq!(prepared.url.as_str(), "https://api.z.ai/api/v1/responses");
+
+        // DeepSeek without version suffix -> /responses
+        let ds = Channel {
+            name: "ds".to_string(),
+            provider_type: ProviderType::Deepseek,
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: "sk-test".to_string(),
+            anthropic_base_url: Some("https://api.deepseek.com/anthropic".to_string()),
+            responses_base_url: None,
+            headers: None,
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+        let prepared_ds = prepare_request(
+            &registry,
+            &ds,
+            RouteKind::OpenaiResponses,
+            &ds.base_url,
+            "/v1/responses",
+            None,
+            &headers,
+            &body,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared_ds.url.as_str(),
+            "https://api.deepseek.com/responses"
+        );
+
+        // Volcengine /v3 version dedup -> /api/v3/responses
+        let ark = Channel {
+            name: "ark".to_string(),
+            provider_type: ProviderType::Openai,
+            base_url: "https://ark.cn-beijing.volces.com/api/v3".to_string(),
+            api_key: "sk-test".to_string(),
+            anthropic_base_url: None,
+            responses_base_url: None,
+            headers: None,
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+        let prepared_ark = prepare_request(
+            &registry,
+            &ark,
+            RouteKind::OpenaiResponses,
+            &ark.base_url,
+            "/v1/responses",
+            None,
+            &headers,
+            &body,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared_ark.url.as_str(),
+            "https://ark.cn-beijing.volces.com/api/v3/responses"
+        );
+    }
+
+    #[test]
+    fn channel_supports_responses_checks_adapter_and_override() {
+        let mut anth = Channel {
+            name: "anth".to_string(),
+            provider_type: ProviderType::Anthropic,
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            api_key: "k".to_string(),
+            anthropic_base_url: None,
+            responses_base_url: None,
+            headers: None,
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+        assert!(!channel_supports_responses(&anth));
+        anth.responses_base_url = Some("https://proxy.example.com/v1".to_string());
+        assert!(channel_supports_responses(&anth));
+
+        let gemini = Channel {
+            name: "gem".to_string(),
+            provider_type: ProviderType::Gemini,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            api_key: "k".to_string(),
+            anthropic_base_url: None,
+            responses_base_url: None,
+            headers: None,
+            model_map: None,
+            models: None,
+            timeouts: None,
+            pricing: None,
+        };
+        assert!(!channel_supports_responses(&gemini));
     }
 }

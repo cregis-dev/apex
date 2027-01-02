@@ -21,13 +21,30 @@ use crate::providers::RouteKind;
 use super::AppState;
 use super::errors::{error_response, gemini_native_error_response};
 use super::gemini_route::validate_gemini_native_route;
-use super::pipeline::{process_gemini_native_direct_pass, process_request};
+use super::pipeline::{
+    process_gemini_native_direct_pass, process_openai_responses_item, process_request,
+};
 
 pub(super) async fn handle_openai(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Response<Body> {
     process_request(state, req, RouteKind::Openai, None, None).await
+}
+
+pub(super) async fn handle_openai_responses(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response<Body> {
+    process_request(state, req, RouteKind::OpenaiResponses, None, None).await
+}
+
+pub(super) async fn handle_openai_responses_item(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(response_id): axum::extract::Path<String>,
+    req: Request<Body>,
+) -> Response<Body> {
+    process_openai_responses_item(state, req, response_id).await
 }
 
 pub(super) async fn handle_anthropic(
@@ -440,6 +457,7 @@ mod tests {
             team_rate_limiter: Arc::new(TeamRateLimiter::new()),
             selector: Arc::new(RouterSelector::new()),
             gemini_replay: Arc::new(GeminiAnthropicReplayCache::new()),
+            response_routes: Arc::new(crate::responses_state::ResponseRouteStore::new()),
             client: reqwest::Client::new(),
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
@@ -478,6 +496,7 @@ mod tests {
             team_rate_limiter: Arc::new(TeamRateLimiter::new()),
             selector: Arc::new(RouterSelector::new()),
             gemini_replay: Arc::new(GeminiAnthropicReplayCache::new()),
+            response_routes: Arc::new(crate::responses_state::ResponseRouteStore::new()),
             client: reqwest::Client::new(),
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
@@ -512,6 +531,7 @@ mod tests {
             base_url: "http://example.com".to_string(),
             api_key: "k2".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: None,
             model_map: None,
             models: None,
@@ -551,6 +571,7 @@ mod tests {
             team_rate_limiter: Arc::new(TeamRateLimiter::new()),
             selector: Arc::new(RouterSelector::new()),
             gemini_replay: Arc::new(GeminiAnthropicReplayCache::new()),
+            response_routes: Arc::new(crate::responses_state::ResponseRouteStore::new()),
             client: reqwest::Client::new(),
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
@@ -607,6 +628,7 @@ mod tests {
             team_rate_limiter: Arc::new(TeamRateLimiter::new()),
             selector: Arc::new(RouterSelector::new()),
             gemini_replay: Arc::new(GeminiAnthropicReplayCache::new()),
+            response_routes: Arc::new(crate::responses_state::ResponseRouteStore::new()),
             client: reqwest::Client::new(),
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
@@ -690,6 +712,7 @@ mod tests {
             team_rate_limiter: Arc::new(TeamRateLimiter::new()),
             selector: Arc::new(RouterSelector::new()),
             gemini_replay: Arc::new(GeminiAnthropicReplayCache::new()),
+            response_routes: Arc::new(crate::responses_state::ResponseRouteStore::new()),
             client: reqwest::Client::new(),
             usage_logger: Arc::new(UsageLogger::new(database.clone())),
             database,
@@ -844,6 +867,7 @@ mod tests {
                 base_url: "https://api.anthropic.com".to_string(),
                 api_key: "k-b".to_string(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 headers: None,
                 model_map: None,
                 models: Some(vec![
@@ -936,6 +960,7 @@ mod tests {
                 base_url: "https://example.com/v1".to_string(),
                 api_key: "k".to_string(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 headers: None,
                 model_map: None,
                 models: Some(vec!["disabled-model".to_string()]),
@@ -985,6 +1010,7 @@ mod tests {
                 base_url: "https://api.deepseek.com/v1".to_string(),
                 api_key: "k".to_string(),
                 anthropic_base_url: None,
+                responses_base_url: None,
                 headers: None,
                 model_map: None,
                 models: Some(vec!["deepseek-chat".to_string()]),
@@ -1114,6 +1140,7 @@ mod tests {
                     base_url: "https://example.com/v1".to_string(),
                     api_key: "k".to_string(),
                     anthropic_base_url: None,
+                    responses_base_url: None,
                     headers: None,
                     model_map: None,
                     models: Some(vec!["pos-weight-model".to_string()]),

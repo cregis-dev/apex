@@ -28,6 +28,7 @@ async fn test_observability_metrics() {
         base_url: base_url(upstream),
         api_key: "sk-test".to_string(),
         anthropic_base_url: None,
+        responses_base_url: None,
         headers: None,
         model_map: None,
         models: None,

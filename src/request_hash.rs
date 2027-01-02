@@ -25,8 +25,19 @@ use serde_json::Value;
 /// is far more than enough collision resistance for per-user dedup.
 pub fn request_hash(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    let payload = semantic_payload(&value);
     let mut canonical = String::new();
+    if let Some(input) = value.get("input") {
+        // OpenAI Responses API: fingerprint `instructions` + `input` so jitter
+        // in sampling parameters (`stream`, `temperature`, `max_output_tokens`)
+        // does not alter the request hash.
+        if let Some(instructions) = value.get("instructions") {
+            write_canonical(instructions, &mut canonical);
+            canonical.push('|');
+        }
+        write_canonical(input, &mut canonical);
+        return Some(fingerprint(canonical.as_bytes()));
+    }
+    let payload = semantic_payload(&value);
     write_canonical(payload, &mut canonical);
     Some(fingerprint(canonical.as_bytes()))
 }
@@ -45,21 +56,66 @@ pub fn request_hash(body: &[u8]) -> Option<String> {
 /// selection. Like the fingerprint, this is one-way and stores no prompt text.
 pub fn session_key(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    // The first content-bearing element is the conversation root: it does not
-    // change as later turns are appended, so it identifies the session.
-    let head = value
+    // 1. OpenAI / Anthropic chat (`messages`) or Gemini native (`contents`).
+    if let Some(head) = value
         .get("messages") // OpenAI / Anthropic chat
         .or_else(|| value.get("contents")) // Gemini native
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())?;
-    let mut canonical = String::new();
-    // Include the system prompt when present (Anthropic sends it top-level;
-    // OpenAI/Gemini fold it into the first message) — it is part of the prefix.
-    if let Some(system) = value.get("system") {
-        write_canonical(system, &mut canonical);
+        .and_then(|arr| arr.first())
+    {
+        let mut canonical = String::new();
+        // Include the system prompt when present (Anthropic sends it top-level;
+        // OpenAI/Gemini fold it into the first message) — it is part of the prefix.
+        if let Some(system) = value.get("system") {
+            write_canonical(system, &mut canonical);
+        }
+        write_canonical(head, &mut canonical);
+        return Some(fingerprint(canonical.as_bytes()));
     }
-    write_canonical(head, &mut canonical);
-    Some(fingerprint(canonical.as_bytes()))
+
+    // 2. OpenAI Responses API stateful chain (`previous_response_id` / `conversation`).
+    let chain_anchor = value
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("prev:{s}"))
+        .or_else(|| {
+            let conv = value.get("conversation")?;
+            conv.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    conv.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(|s| format!("conv:{s}"))
+        });
+    if let Some(anchor) = chain_anchor {
+        let canonical = format!("responses_chain:{anchor}");
+        return Some(fingerprint(canonical.as_bytes()));
+    }
+
+    // 3. OpenAI Responses API stateless prefix (`instructions` + `input`).
+    if let Some(input) = value.get("input") {
+        let mut canonical = String::new();
+        if let Some(instructions) = value.get("instructions") {
+            write_canonical(instructions, &mut canonical);
+        }
+        match input {
+            Value::Array(arr) => {
+                let head = arr.first()?;
+                write_canonical(head, &mut canonical);
+                return Some(fingerprint(canonical.as_bytes()));
+            }
+            Value::String(s) if !s.is_empty() => {
+                write_canonical(input, &mut canonical);
+                return Some(fingerprint(canonical.as_bytes()));
+            }
+            _ => {}
+        }
+    }
+
+    None
 }
 
 /// Pick the content-bearing sub-document to fingerprint, falling back to the
@@ -200,5 +256,23 @@ mod tests {
         assert_eq!(hash.len(), 32);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!hash.contains(secret));
+    }
+
+    #[test]
+    fn responses_api_request_hash_and_session_key() {
+        let a = br#"{"model":"gpt-5","instructions":"Be concise","input":"hello","stream":true}"#;
+        let b = br#"{"model":"gpt-5","instructions":"Be concise","input":"hello","max_output_tokens":64}"#;
+        assert_eq!(request_hash(a), request_hash(b));
+        assert_eq!(session_key(a), session_key(b));
+        assert!(session_key(a).is_some());
+
+        let arr_t1 = br#"{"instructions":"Sys","input":[{"role":"user","content":"turn 1"}]}"#;
+        let arr_t2 = br#"{"instructions":"Sys","input":[{"role":"user","content":"turn 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn 2"}]}"#;
+        assert_eq!(session_key(arr_t1), session_key(arr_t2));
+
+        let prev = br#"{"previous_response_id":"resp_abc","input":"follow up"}"#;
+        let prev_same = br#"{"previous_response_id":"resp_abc","input":"different"}"#;
+        assert_eq!(session_key(prev), session_key(prev_same));
+        assert!(session_key(prev).is_some());
     }
 }

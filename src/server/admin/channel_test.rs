@@ -63,6 +63,12 @@ struct ChannelTestRequest {
     base_url: String,
     #[serde(default)]
     anthropic_base_url: Option<String>,
+    #[serde(default)]
+    responses_base_url: Option<String>,
+    /// When `true`, also send a minimal `/v1/responses` probe (automatically
+    /// enabled whenever `responses_base_url` is supplied).
+    #[serde(default)]
+    test_responses: bool,
     /// Omit / empty to use the stored key of `name`.
     #[serde(default)]
     api_key: Option<String>,
@@ -196,7 +202,21 @@ pub(crate) async fn handle_admin_channel_test(
         return error_response(StatusCode::BAD_REQUEST, &msg);
     }
 
-    let targets = [Some(base_url.as_str()), anthropic_base_url.as_deref()];
+    let responses_base_url = payload
+        .responses_base_url
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(ref responses_url) = responses_base_url
+        && let Err(msg) = crate::utils::validate_upstream_url(responses_url, block_private)
+    {
+        return error_response(StatusCode::BAD_REQUEST, &msg);
+    }
+
+    let targets = [
+        Some(base_url.as_str()),
+        anthropic_base_url.as_deref(),
+        responses_base_url.as_deref(),
+    ];
     let known_target_check = stored
         .as_ref()
         .map(|ch| targets_match_known_origins(ch, &targets));
@@ -241,6 +261,7 @@ pub(crate) async fn handle_admin_channel_test(
         base_url,
         api_key,
         anthropic_base_url,
+        responses_base_url,
         headers,
         model_map: payload.model_map.filter(|m| !m.is_empty()),
         models: None,
@@ -250,6 +271,7 @@ pub(crate) async fn handle_admin_channel_test(
 
     let test_anthropic =
         channel.anthropic_base_url.is_some() || channel.provider_type == ProviderType::Anthropic;
+    let test_responses = channel.responses_base_url.is_some() || payload.test_responses;
 
     let who = match &principal {
         AdminPrincipal::Session(user) => user.email.clone(),
@@ -257,13 +279,18 @@ pub(crate) async fn handle_admin_channel_test(
         AdminPrincipal::Open => "open mode".to_string(),
     };
     tracing::info!(
-        "Channel test by {}: channel={} stored_key={} base_url={} anthropic_base_url={}",
+        "Channel test by {}: channel={} stored_key={} base_url={} anthropic_base_url={} responses_base_url={}",
         who,
         channel.name,
         uses_stored_key,
         display_url_str(&channel.base_url),
         channel
             .anthropic_base_url
+            .as_deref()
+            .map(display_url_str)
+            .unwrap_or_default(),
+        channel
+            .responses_base_url
             .as_deref()
             .map(display_url_str)
             .unwrap_or_default()
@@ -276,13 +303,47 @@ pub(crate) async fn handle_admin_channel_test(
     // Anthropic-only for model probes.
     let is_pure_anthropic = channel.provider_type == ProviderType::Anthropic;
 
-    let results = if is_pure_anthropic {
+    let results = if is_pure_anthropic && !test_responses {
         match model.as_deref() {
             Some(m) => {
                 vec![probe(&state, &channel, &secrets, RouteKind::Anthropic, Some(m)).await]
             }
             None => vec![probe(&state, &channel, &secrets, RouteKind::Openai, None).await],
         }
+    } else if is_pure_anthropic {
+        let anthropic_probe = async {
+            match model.as_deref() {
+                Some(m) => probe(&state, &channel, &secrets, RouteKind::Anthropic, Some(m)).await,
+                None => probe(&state, &channel, &secrets, RouteKind::Openai, None).await,
+            }
+        };
+        let responses_probe = async {
+            match model.as_deref() {
+                Some(m) => {
+                    if !crate::providers::channel_supports_responses(&channel) {
+                        ProbeResult::skipped(
+                            "responses",
+                            "Channel does not support OpenAI Responses API without responses_base_url.",
+                        )
+                    } else {
+                        probe(
+                            &state,
+                            &channel,
+                            &secrets,
+                            RouteKind::OpenaiResponses,
+                            Some(m),
+                        )
+                        .await
+                    }
+                }
+                None => ProbeResult::skipped(
+                    "responses",
+                    "Enter a test model to check this endpoint (sends a minimal /v1/responses request).",
+                ),
+            }
+        };
+        let (anthropic, responses) = tokio::join!(anthropic_probe, responses_probe);
+        vec![anthropic, responses]
     } else {
         let openai_probe = probe(
             &state,
@@ -303,10 +364,40 @@ pub(crate) async fn handle_admin_channel_test(
                 ),
             })
         };
-        let (openai, anthropic) = tokio::join!(openai_probe, anthropic_probe);
+        let responses_probe = async {
+            if !test_responses {
+                return None;
+            }
+            Some(match model.as_deref() {
+                Some(m) => {
+                    if !crate::providers::channel_supports_responses(&channel) {
+                        ProbeResult::skipped(
+                            "responses",
+                            "Channel does not support OpenAI Responses API without responses_base_url.",
+                        )
+                    } else {
+                        probe(
+                            &state,
+                            &channel,
+                            &secrets,
+                            RouteKind::OpenaiResponses,
+                            Some(m),
+                        )
+                        .await
+                    }
+                }
+                None => ProbeResult::skipped(
+                    "responses",
+                    "Enter a test model to check this endpoint (sends a minimal /v1/responses request).",
+                ),
+            })
+        };
+        let (openai, anthropic, responses) =
+            tokio::join!(openai_probe, anthropic_probe, responses_probe);
 
         let mut results = vec![openai];
         results.extend(anthropic);
+        results.extend(responses);
         results
     };
 
@@ -422,6 +513,7 @@ pub(crate) async fn handle_admin_channel_models(
         base_url,
         api_key,
         anthropic_base_url: None,
+        responses_base_url: None,
         headers,
         model_map: None,
         models: None,
@@ -501,6 +593,7 @@ async fn probe_with_limit(
 ) -> ProbeResult {
     let protocol = match route {
         RouteKind::Anthropic => "anthropic",
+        RouteKind::OpenaiResponses => "responses",
         _ => "openai",
     };
 
@@ -513,6 +606,17 @@ async fn probe_with_limit(
                 "model": m,
                 "max_tokens": 1,
                 "messages": [{ "role": "user", "content": "ping" }],
+            }),
+        ),
+        (RouteKind::OpenaiResponses, Some(m)) => (
+            "responses",
+            Method::POST,
+            "/v1/responses",
+            json!({
+                "model": m,
+                "input": "ping",
+                // OpenAI Responses API enforces a minimum of 16 output tokens.
+                "max_output_tokens": 16,
             }),
         ),
         (_, Some(m)) => (
@@ -738,6 +842,7 @@ fn known_origins(channel: &Channel) -> Vec<String> {
     [
         Some(channel.base_url.as_str()),
         channel.anthropic_base_url.as_deref(),
+        channel.responses_base_url.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -1114,6 +1219,7 @@ mod tests {
             base_url: "https://u:pw@api.example.com/v1".into(),
             api_key: "sk-key".into(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: Some(HashMap::from([("x-org".into(), "org-secret-123".into())])),
             model_map: None,
             models: None,
@@ -1186,6 +1292,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             api_key: "sk-saved-secret".to_string(),
             anthropic_base_url: None,
+            responses_base_url: None,
             headers: Some(HashMap::from([(
                 "x-secret-header".to_string(),
                 "top-secret-header-val".to_string(),
@@ -1279,6 +1386,145 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let seen = captured_headers.lock().unwrap();
         assert_eq!(seen.last().unwrap(), &None);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn channel_test_probes_responses_and_guards_known_origins() {
+        let captured_body: Arc<std::sync::Mutex<Option<Value>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let body_slot = captured_body.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        json!({"id":"c1","choices":[]}).to_string(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/responses",
+                axum::routing::post(move |bytes: Bytes| {
+                    let body_slot = body_slot.clone();
+                    async move {
+                        *body_slot.lock().unwrap() = serde_json::from_slice(&bytes).ok();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            json!({"id":"resp_probe","object":"response","output":[]}).to_string(),
+                        )
+                    }
+                }),
+            );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut cfg = crate::server::test_fixtures::create_test_config();
+        cfg.global.auth_keys = vec!["admin-key".to_string()];
+        Arc::make_mut(&mut cfg.channels).push(Channel {
+            name: "saved-resp".to_string(),
+            provider_type: ProviderType::Openai,
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-stored-secret".to_string(),
+            anthropic_base_url: None,
+            responses_base_url: None,
+            headers: None,
+            model_map: None,
+            models: Some(vec!["gpt-5".to_string()]),
+            timeouts: None,
+            pricing: None,
+        });
+        let (state, _db) = crate::server::test_fixtures::state_with_config(cfg);
+
+        // 1. Probe with test_responses=true sends max_output_tokens=16.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-test")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "saved-resp",
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/v1"),
+                    "model": "gpt-5",
+                    "test_responses": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = handle_admin_channel_test(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let results = body["results"].as_array().unwrap();
+        let resp_probe = results
+            .iter()
+            .find(|r| r["protocol"] == "responses")
+            .expect("responses probe should be present");
+        assert_eq!(resp_probe["outcome"], "ok");
+        assert_eq!(resp_probe["kind"], "responses");
+        let sent = captured_body.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["max_output_tokens"], 16);
+        assert_eq!(sent["input"], "ping");
+
+        // 2. Exfiltrating stored key via a foreign responses_base_url is rejected.
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-test")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "name": "saved-resp",
+                    "provider_type": "openai",
+                    "base_url": format!("http://{addr}/v1"),
+                    "responses_base_url": "https://attacker.example.com/v1",
+                    "model": "gpt-5"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bad_resp = handle_admin_channel_test(State(state.clone()), bad_req).await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Pure Anthropic channel without responses_base_url skips Responses probe
+        //    instead of hitting upstream `/v1/responses`.
+        let anth_req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-test")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "provider_type": "anthropic",
+                    "base_url": format!("http://{addr}/v1"),
+                    "api_key": "sk-anth-test",
+                    "model": "claude-4",
+                    "test_responses": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let anth_resp = handle_admin_channel_test(State(state), anth_req).await;
+        assert_eq!(anth_resp.status(), StatusCode::OK);
+        let anth_bytes = axum::body::to_bytes(anth_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let anth_body: Value = serde_json::from_slice(&anth_bytes).unwrap();
+        let anth_results = anth_body["results"].as_array().unwrap();
+        let anth_resp_probe = anth_results
+            .iter()
+            .find(|r| r["protocol"] == "responses")
+            .expect("skipped responses probe should be present");
+        assert_eq!(anth_resp_probe["outcome"], "skipped");
 
         server_task.abort();
     }
