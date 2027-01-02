@@ -27,6 +27,7 @@
 - [Backend Development](./current/guides/development-backend.md) - 后端开发指南
 - [Operations](./current/guides/operations.md) - 操作手册
 - [Deployment](./current/guides/deployment.md) - 部署指南
+- [Responses API Rollout](./current/guides/responses-api-rollout.md) - Responses API 上线与运维配置指南
 - [Testing Strategy](./current/guides/testing-strategy.md) - 当前推荐测试策略
 
 ### Metadata

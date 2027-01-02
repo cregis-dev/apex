@@ -1,7 +1,8 @@
-use crate::database::{Database, UsageTelemetry};
+use crate::database::{Database, ResponseRouteRecord, UsageTelemetry};
 use crate::metrics::MetricsState;
 use crate::middleware::ratelimit::{QuotaReservation, TeamRateLimiter};
 use crate::providers::RouteKind;
+use crate::responses_state::ResponseRouteStore;
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
@@ -14,12 +15,25 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+/// Captures the upstream `response.id` from a `/v1/responses` stream or JSON
+/// body and records the originating channel for stateful follow-up calls.
+#[derive(Clone)]
+pub struct ResponseRouteHook {
+    pub store: Arc<ResponseRouteStore>,
+    pub team_id: String,
+    pub router: String,
+    pub channel: String,
+    pub model: String,
+    pub session_key: Option<String>,
+}
+
 /// Optional per-request timing/attempt context captured on the gateway hot path.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TelemetryContext {
     pub request_start: Option<Instant>,
     pub upstream_model: Option<String>,
     pub attempt_count: u32,
+    pub response_route_hook: Option<ResponseRouteHook>,
 }
 
 pub struct UsageLogger {
@@ -213,6 +227,9 @@ struct UsageTrackerState {
     protocol: Option<String>,
     endpoint: Option<String>,
     attempt_count: i64,
+    route: RouteKind,
+    response_route_hook: Option<ResponseRouteHook>,
+    recorded_response_id: Option<String>,
 }
 
 impl UsageTrackerState {
@@ -261,6 +278,9 @@ impl UsageTrackerState {
             protocol: None,
             endpoint: None,
             attempt_count: 1,
+            route: RouteKind::Openai,
+            response_route_hook: None,
+            recorded_response_id: None,
         }
     }
 
@@ -338,8 +358,85 @@ impl UsageTrackerState {
         }
     }
 
+    fn maybe_record_response_route(&mut self, json: &Value) {
+        if self.recorded_response_id.is_some() {
+            return;
+        }
+        let Some(hook) = self.response_route_hook.as_ref() else {
+            return;
+        };
+        let response_id = json
+            .get("response")
+            .and_then(|r| r.get("id"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                (json.get("object").and_then(|v| v.as_str()) == Some("response"))
+                    .then(|| json.get("id").and_then(|v| v.as_str()))
+                    .flatten()
+            });
+        let Some(id) = response_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        hook.store.record(ResponseRouteRecord {
+            team_id: hook.team_id.clone(),
+            response_id: id.to_string(),
+            router: hook.router.clone(),
+            channel: hook.channel.clone(),
+            model: hook.model.clone(),
+            session_key: hook.session_key.clone(),
+        });
+        self.recorded_response_id = Some(id.to_string());
+    }
+
+    fn apply_input_output_usage(&mut self, usage: &Value, is_responses: bool) {
+        // OpenAI Responses API includes cached tokens inside `input_tokens`
+        // (`input_tokens_details.cached_tokens`), whereas Anthropic excludes
+        // `cache_read_input_tokens` from `input_tokens`.
+        let responses_shape = is_responses || usage.get("input_tokens_details").is_some();
+        if responses_shape {
+            let cached = usage
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+                self.input_tokens = self.input_tokens.max(input.saturating_sub(cached));
+            }
+            if cached > 0 {
+                self.cache_read_tokens = self.cache_read_tokens.max(cached);
+            }
+            if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
+                self.output_tokens = self.output_tokens.max(output);
+            }
+            return;
+        }
+
+        // Anthropic message_start / message_delta usage.
+        if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+            self.input_tokens = self.input_tokens.max(input);
+        }
+        if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
+            self.output_tokens = self.output_tokens.max(output);
+        }
+        if let Some(cr) = usage
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+        {
+            self.cache_read_tokens = self.cache_read_tokens.max(cr);
+        }
+        if let Some(cw) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+        {
+            self.cache_write_tokens = self.cache_write_tokens.max(cw);
+        }
+    }
+
     fn extract_usage(&mut self, json: &Value) {
-        // OpenAI / Generic / Anthropic message_delta
+        self.maybe_record_response_route(json);
+        let is_responses = matches!(self.route, RouteKind::OpenaiResponses);
+
+        // OpenAI / Generic / Anthropic message_delta / non-streaming Responses API
         if let Some(usage) = json.get("usage") {
             if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
                 // OpenAI-compatible providers count cached tokens *inside* prompt_tokens;
@@ -364,30 +461,15 @@ impl UsageTrackerState {
             if let Some(completion) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                 self.output_tokens = completion;
             }
-            // Anthropic message_delta usage. These are cumulative snapshots, and some
-            // upstreams repeat input_tokens across message_start and message_delta
-            // (DashScope's Anthropic endpoint sends a preliminary count in
-            // message_start and the final count in message_delta), so take the max
-            // rather than summing, which would double-count. input_tokens already
-            // excludes cache, which is tracked separately.
-            if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
-                self.input_tokens = self.input_tokens.max(input);
-            }
-            if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
-                self.output_tokens = self.output_tokens.max(output);
-            }
-            if let Some(cr) = usage
-                .get("cache_read_input_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                self.cache_read_tokens = self.cache_read_tokens.max(cr);
-            }
-            if let Some(cw) = usage
-                .get("cache_creation_input_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                self.cache_write_tokens = self.cache_write_tokens.max(cw);
-            }
+            self.apply_input_output_usage(usage, is_responses);
+        }
+
+        // OpenAI Responses API streaming events (`response.completed`,
+        // `response.incomplete`, `response.failed`) carry usage inside `response.usage`.
+        if let Some(response_obj) = json.get("response")
+            && let Some(usage) = response_obj.get("usage")
+        {
+            self.apply_input_output_usage(usage, true);
         }
 
         // Anthropic message_start (usage is inside message object). Same max
@@ -395,24 +477,7 @@ impl UsageTrackerState {
         if let Some(message) = json.get("message")
             && let Some(usage) = message.get("usage")
         {
-            if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
-                self.input_tokens = self.input_tokens.max(input);
-            }
-            if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
-                self.output_tokens = self.output_tokens.max(output);
-            }
-            if let Some(cr) = usage
-                .get("cache_read_input_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                self.cache_read_tokens = self.cache_read_tokens.max(cr);
-            }
-            if let Some(cw) = usage
-                .get("cache_creation_input_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                self.cache_write_tokens = self.cache_write_tokens.max(cw);
-            }
+            self.apply_input_output_usage(usage, false);
         }
 
         // Gemini native generateContent / streamGenerateContent.
@@ -683,6 +748,9 @@ fn is_meaningful_stream_content(json: &Value) -> bool {
                 | "response.audio_transcript.delta"
                 | "response.function_call_arguments.delta"
                 | "response.refusal.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_text.delta"
+                | "response.content_part.delta"
         ) && json
             .get("delta")
             .and_then(|v| v.as_str())
@@ -705,6 +773,7 @@ fn is_meaningful_stream_content(json: &Value) -> bool {
 fn route_label(route: RouteKind) -> &'static str {
     match route {
         RouteKind::Openai => "openai",
+        RouteKind::OpenaiResponses => "openai_responses",
         RouteKind::Anthropic => "anthropic",
         RouteKind::GeminiNative => "gemini_native",
     }
@@ -712,7 +781,7 @@ fn route_label(route: RouteKind) -> &'static str {
 
 fn stream_error_event(route: RouteKind) -> Bytes {
     let body = match route {
-        RouteKind::Anthropic => serde_json::json!({
+        RouteKind::Anthropic | RouteKind::OpenaiResponses => serde_json::json!({
             "type": "error",
             "error": {
                 "type": "upstream_body_error",
@@ -735,7 +804,9 @@ fn stream_error_event(route: RouteKind) -> Bytes {
     };
 
     match route {
-        RouteKind::Anthropic => Bytes::from(format!("event: error\ndata: {body}\n\n")),
+        RouteKind::Anthropic | RouteKind::OpenaiResponses => {
+            Bytes::from(format!("event: error\ndata: {body}\n\n"))
+        }
         RouteKind::Openai | RouteKind::GeminiNative => Bytes::from(format!("data: {body}\n\n")),
     }
 }
@@ -756,7 +827,7 @@ fn upstream_body_error_response(route: RouteKind, timed_out: bool) -> Response<B
                 "status": "UNAVAILABLE",
             }
         }),
-        RouteKind::Openai => serde_json::json!({
+        RouteKind::Openai | RouteKind::OpenaiResponses => serde_json::json!({
             "error": {
                 "type": "upstream_body_error",
                 "message": UPSTREAM_BODY_ERROR_MESSAGE,
@@ -973,6 +1044,8 @@ pub async fn wrap_response_with_telemetry(
         tracker.protocol = protocol;
         tracker.endpoint = endpoint;
         tracker.attempt_count = attempt_count;
+        tracker.route = route;
+        tracker.response_route_hook = telemetry.response_route_hook;
         let state = Arc::new(Mutex::new(tracker));
         let stream = body.into_data_stream();
         let usage_stream = UsageStream {
@@ -1058,6 +1131,8 @@ pub async fn wrap_response_with_telemetry(
         state.protocol = protocol;
         state.endpoint = endpoint;
         state.attempt_count = attempt_count;
+        state.route = route;
+        state.response_route_hook = telemetry.response_route_hook;
 
         if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
             state.extract_usage(&json);
@@ -1824,5 +1899,119 @@ mod tests {
 
         tracker.process_sse_line(r#"data: {"type":"content_block_delta","delta":{"text":"ok"}}"#);
         assert!(tracker.first_token_ms.is_some());
+    }
+
+    #[test]
+    fn responses_api_extracts_streaming_usage_cached_tokens_ttft_and_route_id() {
+        let (dir, logger) = create_test_logger();
+        let metrics = create_test_metrics();
+        let db = Arc::new(Database::new(Some(dir.path().to_string_lossy().to_string())).unwrap());
+        let store = Arc::new(ResponseRouteStore::with_persistence(
+            db,
+            std::time::Duration::from_secs(600),
+        ));
+
+        let mut tracker = UsageTrackerState::new(
+            "team-r".to_string(),
+            Some("req-resp".to_string()),
+            "r-resp".to_string(),
+            Some("*".to_string()),
+            "ch-openai".to_string(),
+            "gpt-5".to_string(),
+            logger,
+            metrics,
+            Some(15.0),
+            false,
+        );
+        tracker.route = RouteKind::OpenaiResponses;
+        tracker.is_stream = true;
+        tracker.request_start = Some(Instant::now() - std::time::Duration::from_millis(20));
+        tracker.response_route_hook = Some(ResponseRouteHook {
+            store: store.clone(),
+            team_id: "team-r".to_string(),
+            router: "r-resp".to_string(),
+            channel: "ch-openai".to_string(),
+            model: "gpt-5".to_string(),
+            session_key: Some("sess-r".to_string()),
+        });
+
+        tracker.process_sse_line(
+            r#"data: {"type":"response.created","response":{"id":"resp_stream_1","object":"response"}}"#,
+        );
+        assert!(tracker.first_token_ms.is_none());
+        let recorded = store
+            .lookup("team-r", "resp_stream_1")
+            .expect("response_id should be recorded on response.created");
+        assert_eq!(recorded.channel, "ch-openai");
+
+        tracker.process_sse_line(
+            r#"data: {"type":"response.reasoning_summary_text.delta","delta":"thinking..."}"#,
+        );
+        assert!(tracker.first_token_ms.is_some());
+
+        tracker.process_sse_line(
+            r#"data: {"type":"response.completed","response":{"id":"resp_stream_1","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":60},"output_tokens":25}}}"#,
+        );
+        assert_eq!(tracker.input_tokens, 40);
+        assert_eq!(tracker.cache_read_tokens, 60);
+        assert_eq!(tracker.output_tokens, 25);
+    }
+
+    #[test]
+    fn responses_api_non_streaming_subtracts_cached_tokens_without_changing_anthropic() {
+        let (_dir, logger) = create_test_logger();
+        let metrics = create_test_metrics();
+
+        let mut resp_tracker = UsageTrackerState::new(
+            "t".to_string(),
+            None,
+            "r".to_string(),
+            None,
+            "c".to_string(),
+            "m".to_string(),
+            logger.clone(),
+            metrics.clone(),
+            None,
+            false,
+        );
+        resp_tracker.route = RouteKind::OpenaiResponses;
+        resp_tracker.extract_usage(&serde_json::json!({
+            "id": "resp_sync_1",
+            "object": "response",
+            "usage": {
+                "input_tokens": 200,
+                "input_tokens_details": { "cached_tokens": 150 },
+                "output_tokens": 30
+            }
+        }));
+        assert_eq!(resp_tracker.input_tokens, 50);
+        assert_eq!(resp_tracker.cache_read_tokens, 150);
+        assert_eq!(resp_tracker.output_tokens, 30);
+
+        // Anthropic `input_tokens` already excludes cache — must NOT subtract.
+        let mut anth_tracker = UsageTrackerState::new(
+            "t".to_string(),
+            None,
+            "r".to_string(),
+            None,
+            "c".to_string(),
+            "m".to_string(),
+            logger,
+            metrics,
+            None,
+            false,
+        );
+        anth_tracker.route = RouteKind::Anthropic;
+        anth_tracker.extract_usage(&serde_json::json!({
+            "type": "message_delta",
+            "usage": {
+                "input_tokens": 200,
+                "cache_read_input_tokens": 150,
+                "output_tokens": 30
+            }
+        }));
+        assert_eq!(anth_tracker.input_tokens, 200);
+        assert_eq!(anth_tracker.cache_read_tokens, 150);
+        assert_eq!(anth_tracker.output_tokens, 30);
     }
 }

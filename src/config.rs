@@ -771,6 +771,8 @@ pub struct Channel {
     pub base_url: String,
     pub api_key: String,
     pub anthropic_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_base_url: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub model_map: Option<HashMap<String, String>>,
     /// Explicit list of models supported by this channel (optional).

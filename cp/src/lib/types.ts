@@ -387,6 +387,7 @@ export interface AdminChannel {
   provider_type: ProviderType
   base_url: string
   anthropic_base_url: string | null
+  responses_base_url: string | null
   /** Requested model name -> upstream model name. Exact match; null when unset. */
   model_map: Record<string, string> | null
   /** Explicit list of models supported by this channel, or null when unset. */
@@ -401,6 +402,7 @@ export interface CreateChannelRequest {
   base_url: string
   api_key: string
   anthropic_base_url?: string | null
+  responses_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
   /** At least one concrete model ID is required. */
@@ -436,6 +438,9 @@ export interface ChannelTestRequest {
   provider_type: ProviderType
   base_url: string
   anthropic_base_url?: string | null
+  responses_base_url?: string | null
+  /** When true, also sends a minimal /v1/responses probe. */
+  test_responses?: boolean
   /** Omit to use the stored key of `name`. */
   api_key?: string
   model_map?: Record<string, string> | null
@@ -446,8 +451,8 @@ export interface ChannelTestRequest {
 export type ChannelTestOutcome = 'ok' | 'warn' | 'error' | 'skipped'
 
 export interface ChannelTestResult {
-  protocol: 'openai' | 'anthropic'
-  kind?: 'models' | 'chat'
+  protocol: 'openai' | 'anthropic' | 'responses'
+  kind?: 'models' | 'chat' | 'responses'
   outcome: ChannelTestOutcome
   status?: number
   latency_ms?: number
@@ -471,6 +476,7 @@ export interface UpdateChannelRequest {
   /** Omit to keep current. Empty string is rejected. */
   api_key?: string
   anthropic_base_url?: string | null
+  responses_base_url?: string | null
   headers?: Record<string, string> | null
   model_map?: Record<string, string> | null
   /** Omit to keep current (must already be non-empty); when supplied, must contain at least one concrete model ID. */
@@ -518,11 +524,17 @@ export interface ChannelApiKeyEntry {
   api_key: string
 }
 
-/** GET /api/cp/provider-templates entry — default URLs per provider type. */
+/** GET /api/cp/provider-templates entry — vendor preset & default URLs. */
 export interface ProviderTemplate {
+  id?: string
+  label?: string
+  group?: string
   provider_type: ProviderType
   base_url: string
   anthropic_base_url: string | null
+  responses_base_url?: string | null
+  supports_responses?: boolean
+  note?: string
 }
 
 export interface AdminListResponse<T> {

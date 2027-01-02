@@ -54,6 +54,7 @@ pub(crate) use errors::protocol_error_response;
 pub(crate) use gemini_route::validate_gemini_native_route;
 use proxy::{
     handle_anthropic, handle_gemini_native, handle_model_get, handle_models, handle_openai,
+    handle_openai_responses, handle_openai_responses_item,
 };
 
 use crate::config::Config;
@@ -97,6 +98,8 @@ pub struct AppState {
     pub team_rate_limiter: Arc<TeamRateLimiter>,
     pub selector: Arc<RouterSelector>,
     pub gemini_replay: Arc<GeminiAnthropicReplayCache>,
+    /// Persistent + in-memory routing table for stateful `/v1/responses` calls.
+    pub response_routes: Arc<crate::responses_state::ResponseRouteStore>,
     pub client: reqwest::Client,
     pub usage_logger: Arc<UsageLogger>,
     pub database: Arc<Database>,
@@ -384,6 +387,12 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, anyhow::Error> {
             database.clone(),
             gemini_replay_ttl,
         )),
+        response_routes: Arc::new(
+            crate::responses_state::ResponseRouteStore::with_persistence(
+                database.clone(),
+                crate::responses_state::DEFAULT_DURABLE_TTL,
+            ),
+        ),
         client,
         usage_logger,
         database,
@@ -407,7 +416,21 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(handle_models))
         .route("/v1/models/*model_id", get(handle_model_get))
         .route("/v1/messages", post(handle_anthropic))
-        .route("/v1/responses", post(handle_openai))
+        .route("/v1/responses", post(handle_openai_responses))
+        // Static `/input_tokens` route must precede `:response_id`.
+        .route("/v1/responses/input_tokens", post(handle_openai_responses))
+        .route(
+            "/v1/responses/:response_id",
+            get(handle_openai_responses_item).delete(handle_openai_responses_item),
+        )
+        .route(
+            "/v1/responses/:response_id/cancel",
+            post(handle_openai_responses_item),
+        )
+        .route(
+            "/v1/responses/:response_id/input_items",
+            get(handle_openai_responses_item),
+        )
         // Compatibility routes (no /v1 prefix)
         .route("/chat/completions", post(handle_openai))
         .route("/completions", post(handle_openai))
@@ -415,7 +438,20 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/models", get(handle_models))
         .route("/models/*model_id", get(handle_model_get))
         .route("/messages", post(handle_anthropic))
-        .route("/responses", post(handle_openai))
+        .route("/responses", post(handle_openai_responses))
+        .route("/responses/input_tokens", post(handle_openai_responses))
+        .route(
+            "/responses/:response_id",
+            get(handle_openai_responses_item).delete(handle_openai_responses_item),
+        )
+        .route(
+            "/responses/:response_id/cancel",
+            post(handle_openai_responses_item),
+        )
+        .route(
+            "/responses/:response_id/input_items",
+            get(handle_openai_responses_item),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             compliance_middleware,

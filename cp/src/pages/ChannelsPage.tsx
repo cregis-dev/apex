@@ -29,6 +29,148 @@ const PROVIDER_TYPES: ProviderType[] = [
 const PROTOCOL_LABEL: Record<ChannelTestResult['protocol'], string> = {
   openai: 'Base URL',
   anthropic: 'Anthropic URL',
+  responses: 'Responses URL',
+}
+
+function templateKey(tpl: ProviderTemplate): string {
+  return tpl.id || tpl.provider_type
+}
+
+function templateLabel(tpl: ProviderTemplate): string {
+  return tpl.label || tpl.provider_type
+}
+
+function isVersionSegment(segment: string): boolean {
+  return /^v\d+(\.\d+)?([-_]?(alpha|beta|rc)\d*)?$/i.test(segment || '')
+}
+
+function trimTrailingSlashes(url: string): string {
+  return url.trim().replace(/\/+$/, '')
+}
+
+function channelSupportsResponses(
+  providerType: ProviderType,
+  responsesBaseUrl: string,
+): boolean {
+  if (responsesBaseUrl.trim()) return true
+  return providerType !== 'anthropic' && providerType !== 'gemini' && providerType !== 'jina'
+}
+
+/**
+ * Mirrors backend `build_url_for_route` / adapter path mapping so the live
+ * preview matches what Apex actually forwards upstream.
+ */
+function resolvePreviewUrl(
+  baseUrl: string,
+  path: string,
+  providerType: ProviderType,
+  kind: 'chat' | 'responses' | 'anthropic',
+): string {
+  let trimmed = trimTrailingSlashes(baseUrl)
+  if (!trimmed) return '—'
+  if (kind === 'anthropic' && !['anthropic', 'custom_dual', 'openrouter', 'ollama', 'zai'].includes(providerType)) {
+    if (trimmed.endsWith('/v1')) trimmed = `${trimmed.slice(0, -3)}/anthropic`
+    else if (!trimmed.endsWith('/anthropic')) trimmed = `${trimmed}/anthropic`
+  }
+  if ((kind === 'chat' || kind === 'responses') && ['deepseek', 'moonshot', 'minimax'].includes(providerType)) {
+    if (trimmed.endsWith('/anthropic')) trimmed = `${trimmed.slice(0, -10)}/v1`
+  }
+  const cleanPath = path.replace(/^\/+/, '')
+  const lastSeg = trimmed.split('/').pop() || ''
+  if (providerType === 'deepseek' && kind === 'responses' && !isVersionSegment(lastSeg)) {
+    return `${trimmed}/responses`
+  }
+  if (providerType === 'gemini' && kind === 'chat') {
+    const stripped = cleanPath.startsWith('v1/') ? cleanPath.slice(3) : cleanPath
+    return trimmed.includes('/openai') ? `${trimmed}/${stripped}` : `${trimmed}/openai/${stripped}`
+  }
+  if (kind === 'anthropic') {
+    if (trimmed.endsWith('/v1') && cleanPath.startsWith('v1/')) {
+      return `${trimmed}/${cleanPath.slice(3)}`
+    }
+    if (trimmed.endsWith('/v1beta') && cleanPath.startsWith('v1beta/')) {
+      return `${trimmed}/${cleanPath.slice(7)}`
+    }
+    return `${trimmed}/${cleanPath}`
+  }
+  if (isVersionSegment(lastSeg) && cleanPath.startsWith('v1/')) {
+    return `${trimmed}/${cleanPath.slice(3)}`
+  }
+  return `${trimmed}/${cleanPath}`
+}
+
+function normalizePastedEndpointUrl(raw: string): {
+  baseUrl: string
+  responsesOverride?: string
+  notice?: { kind: 'ok' | 'warn'; text: string }
+} {
+  const trimmed = trimTrailingSlashes(raw)
+  if (!trimmed) return { baseUrl: trimmed }
+
+  // Special case: Z.AI Coding Plan `/paas/v4` does not serve Responses API.
+  if (/api\.z\.ai\/api\/(coding\/)?paas\/v4\/(v1\/)?responses$/i.test(trimmed)) {
+    const base = trimmed.replace(/\/(v1\/)?responses$/i, '')
+    return {
+      baseUrl: base,
+      responsesOverride: 'https://api.z.ai/api/v1',
+      notice: {
+        kind: 'warn',
+        text: 'Detected Z.AI /paas/v4 Responses URL: kept Base URL as /paas/v4 and set Responses base URL to https://api.z.ai/api/v1.',
+      },
+    }
+  }
+
+  const suffixes: [string, string][] = [
+    ['/v1/chat/completions', '/v1'],
+    ['/chat/completions', ''],
+    ['/v1/responses/input_tokens', '/v1'],
+    ['/responses/input_tokens', ''],
+    ['/v1/responses', '/v1'],
+    ['/responses', ''],
+    ['/v1/messages', '/v1'],
+    ['/messages', ''],
+  ]
+  const lower = trimmed.toLowerCase()
+  for (const [suf, keep] of suffixes) {
+    if (lower.endsWith(suf)) {
+      const prefix = trimmed.slice(0, trimmed.length - suf.length)
+      const lastSeg = prefix.split('/').pop() || ''
+      const cleaned = trimTrailingSlashes(isVersionSegment(lastSeg) ? prefix : `${prefix}${keep}`)
+      return {
+        baseUrl: cleaned,
+        notice: {
+          kind: 'ok',
+          text: `Stripped endpoint suffix "${suf}" — normalized Base URL to ${cleaned}.`,
+        },
+      }
+    }
+  }
+  return { baseUrl: trimmed }
+}
+
+function findMatchingPresetKey(
+  templates: ProviderTemplate[],
+  providerType: ProviderType,
+  baseUrl: string,
+  responsesUrl: string,
+  anthropicUrl: string,
+): string {
+  const b = trimTrailingSlashes(baseUrl)
+  const r = trimTrailingSlashes(responsesUrl)
+  const a = trimTrailingSlashes(anthropicUrl)
+  const exact = templates.find(
+    (t) =>
+      t.provider_type === providerType &&
+      trimTrailingSlashes(t.base_url) === b &&
+      trimTrailingSlashes(t.responses_base_url ?? '') === r &&
+      trimTrailingSlashes(t.anthropic_base_url ?? '') === a,
+  )
+  if (exact) return templateKey(exact)
+  const byTypeAndBase = templates.find(
+    (t) => t.provider_type === providerType && trimTrailingSlashes(t.base_url) === b,
+  )
+  if (byTypeAndBase) return templateKey(byTypeAndBase)
+  return `custom:${providerType}`
 }
 
 const OUTCOME_DOT: Record<ChannelTestResult['outcome'], string> = {
@@ -75,9 +217,11 @@ interface ChannelModelRow {
 
 interface ChannelFormState {
   name: string
+  preset_key: string
   provider_type: ProviderType
   base_url: string
   anthropic_base_url: string
+  responses_base_url: string
   api_key: string
   keep_existing_key: boolean
   pricing: string
@@ -87,9 +231,11 @@ interface ChannelFormState {
 function emptyForm(): ChannelFormState {
   return {
     name: '',
+    preset_key: 'openai',
     provider_type: 'openai',
     base_url: '',
     anthropic_base_url: '',
+    responses_base_url: '',
     api_key: '',
     keep_existing_key: false,
     pricing: '',
@@ -97,7 +243,7 @@ function emptyForm(): ChannelFormState {
   }
 }
 
-function channelToForm(ch: AdminChannel): ChannelFormState {
+function channelToForm(ch: AdminChannel, templates: ProviderTemplate[]): ChannelFormState {
   const modelMap = ch.model_map ?? {}
   const mapEntries = Object.entries(modelMap)
   const mapByKey = new Map<string, string>(mapEntries)
@@ -129,11 +275,21 @@ function channelToForm(ch: AdminChannel): ChannelFormState {
     })
   }
 
+  const responsesUrl = ch.responses_base_url ?? ''
+  const anthropicUrl = ch.anthropic_base_url ?? ''
   return {
     name: ch.name,
+    preset_key: findMatchingPresetKey(
+      templates,
+      ch.provider_type,
+      ch.base_url,
+      responsesUrl,
+      anthropicUrl,
+    ),
     provider_type: ch.provider_type,
     base_url: ch.base_url,
-    anthropic_base_url: ch.anthropic_base_url ?? '',
+    anthropic_base_url: anthropicUrl,
+    responses_base_url: responsesUrl,
     api_key: '',
     keep_existing_key: true,
     pricing: ch.pricing ?? '',
@@ -143,12 +299,13 @@ function channelToForm(ch: AdminChannel): ChannelFormState {
 
 function endpointSignature(form: Pick<
   ChannelFormState,
-  'provider_type' | 'base_url' | 'anthropic_base_url' | 'keep_existing_key' | 'api_key'
+  'provider_type' | 'base_url' | 'anthropic_base_url' | 'responses_base_url' | 'keep_existing_key' | 'api_key'
 >): string {
   return JSON.stringify([
     form.provider_type,
     form.base_url.trim(),
     form.anthropic_base_url.trim(),
+    form.responses_base_url.trim(),
     form.keep_existing_key,
     form.api_key,
   ])
@@ -157,7 +314,7 @@ function endpointSignature(form: Pick<
 function rowTestSignature(
   form: Pick<
     ChannelFormState,
-    'provider_type' | 'base_url' | 'anthropic_base_url' | 'keep_existing_key' | 'api_key'
+    'provider_type' | 'base_url' | 'anthropic_base_url' | 'responses_base_url' | 'keep_existing_key' | 'api_key'
   >,
   id: string,
   upstream: string,
@@ -392,6 +549,9 @@ function ChannelEditor({
   const [testingKey, setTestingKey] = useState<string | null>(null)
   const [batchTesting, setBatchTesting] = useState(false)
   const [lastProbe, setLastProbe] = useState<LastProbeState | null>(null)
+  const [advUrlsOpen, setAdvUrlsOpen] = useState(false)
+  const [pasteNotice, setPasteNotice] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null)
+  const [probeResponses, setProbeResponses] = useState(false)
   const fetchSeq = useRef(0)
   const probeSeq = useRef(0)
   const prevEndpointSigRef = useRef<string>(endpointSignature(initial))
@@ -424,6 +584,9 @@ function ChannelEditor({
       setTestingKey(null)
       setBatchTesting(false)
       setLastProbe(null)
+      setAdvUrlsOpen(Boolean(initial.responses_base_url.trim() || initial.anthropic_base_url.trim()))
+      setPasteNotice(null)
+      setProbeResponses(Boolean(initial.responses_base_url.trim()))
     } else {
       fetchSeq.current += 1
       probeSeq.current += 1
@@ -432,8 +595,20 @@ function ChannelEditor({
   }, [open, initial])
 
   const fetchedSet = useMemo(() => new Set(fetchedModels ?? []), [fetchedModels])
-  const currentTemplate = templates.find((t) => t.provider_type === form.provider_type)
+  const currentTemplate = templates.find((t) => templateKey(t) === form.preset_key)
+    ?? templates.find((t) => t.provider_type === form.provider_type)
   const currentEndpointSig = endpointSignature(form)
+
+  const groupedTemplates = useMemo(() => {
+    const groups = new Map<string, ProviderTemplate[]>()
+    for (const tpl of templates) {
+      const g = tpl.group || 'Other'
+      const arr = groups.get(g) ?? []
+      arr.push(tpl)
+      groups.set(g, arr)
+    }
+    return [...groups.entries()]
+  }, [templates])
 
   function evaluateStatus(
     row: ChannelModelRow,
@@ -487,34 +662,72 @@ function ChannelEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, syncedInitial, initial, currentEndpointSig])
 
-  function handleProviderChange(pt: ProviderType) {
-    const tpl = templates.find((t) => t.provider_type === pt)
+  function handlePresetChange(value: string) {
+    setPasteNotice(null)
+    if (value.startsWith('custom:')) {
+      const pt = value.slice('custom:'.length) as ProviderType
+      setForm((f) => ({ ...f, preset_key: value, provider_type: pt }))
+      return
+    }
+    const tpl = templates.find((t) => templateKey(t) === value)
+    if (!tpl) return
+    const nextResponses = tpl.responses_base_url ?? ''
+    const nextAnthropic = tpl.anthropic_base_url ?? ''
     setForm((f) => {
-      if (!tpl) return { ...f, provider_type: pt }
       if (mode === 'create') {
         return {
           ...f,
-          provider_type: pt,
+          preset_key: value,
+          provider_type: tpl.provider_type,
           base_url: tpl.base_url,
-          anthropic_base_url: tpl.anthropic_base_url ?? '',
+          responses_base_url: nextResponses,
+          anthropic_base_url: nextAnthropic,
         }
       }
       return {
         ...f,
-        provider_type: pt,
+        preset_key: value,
+        provider_type: tpl.provider_type,
         base_url: f.base_url.trim() ? f.base_url : tpl.base_url,
-        anthropic_base_url: f.anthropic_base_url.trim() ? f.anthropic_base_url : (tpl.anthropic_base_url ?? ''),
+        responses_base_url: f.responses_base_url.trim() ? f.responses_base_url : nextResponses,
+        anthropic_base_url: f.anthropic_base_url.trim() ? f.anthropic_base_url : nextAnthropic,
       }
     })
+    if (mode === 'create') {
+      setAdvUrlsOpen(Boolean(nextResponses || nextAnthropic))
+      setProbeResponses(Boolean(nextResponses))
+    } else if (nextResponses || nextAnthropic) {
+      setAdvUrlsOpen(true)
+    }
   }
 
   function applyDefaults() {
     if (!currentTemplate) return
+    setPasteNotice(null)
+    const nextResponses = currentTemplate.responses_base_url ?? ''
+    const nextAnthropic = currentTemplate.anthropic_base_url ?? ''
     setForm((f) => ({
       ...f,
       base_url: currentTemplate.base_url,
-      anthropic_base_url: currentTemplate.anthropic_base_url ?? '',
+      responses_base_url: nextResponses,
+      anthropic_base_url: nextAnthropic,
     }))
+    if (nextResponses || nextAnthropic) setAdvUrlsOpen(true)
+  }
+
+  function handleBaseUrlNormalize(raw: string) {
+    const res = normalizePastedEndpointUrl(raw)
+    if (!res.notice) return
+    setForm((f) => ({
+      ...f,
+      base_url: res.baseUrl,
+      responses_base_url: res.responsesOverride ? res.responsesOverride : f.responses_base_url,
+    }))
+    if (res.responsesOverride) {
+      setAdvUrlsOpen(true)
+      setProbeResponses(true)
+    }
+    setPasteNotice(res.notice)
   }
 
   const idInvalid = mode === 'create' && !form.name.trim()
@@ -523,9 +736,11 @@ function ChannelEditor({
     ? !form.api_key.trim()
     : !form.keep_existing_key && !form.api_key.trim()
 
-  const savedOrigins = [initial.base_url, initial.anthropic_base_url].map(originOf).filter(Boolean)
+  const savedOrigins = [initial.base_url, initial.anthropic_base_url, initial.responses_base_url]
+    .map(originOf)
+    .filter(Boolean)
   const storedKeyToNewHost = mode === 'edit' && form.keep_existing_key
-    && [form.base_url, form.anthropic_base_url]
+    && [form.base_url, form.anthropic_base_url, form.responses_base_url]
       .filter((u) => u.trim())
       .map(originOf)
       .some((o) => o !== null && !savedOrigins.includes(o))
@@ -558,6 +773,8 @@ function ChannelEditor({
       provider_type: form.provider_type,
       base_url: form.base_url.trim(),
       anthropic_base_url: form.anthropic_base_url.trim() || null,
+      responses_base_url: form.responses_base_url.trim() || null,
+      test_responses: probeResponses || Boolean(form.responses_base_url.trim()),
       model_map: up && up !== id ? Object.fromEntries([[id, up]]) : null,
       model: id,
     }
@@ -986,24 +1203,48 @@ function ChannelEditor({
 
             <div>
               <div className="channel-field-label-row">
-                <span className="channel-field-label">Provider type</span>
+                <span className="channel-field-label">Provider preset</span>
+                <span className="channel-preset-adapter" title="Underlying adapter">
+                  {form.provider_type}
+                </span>
               </div>
               <select
                 className="select"
-                value={form.provider_type}
-                onChange={(e) => handleProviderChange(e.target.value as ProviderType)}
+                value={form.preset_key}
+                onChange={(e) => handlePresetChange(e.target.value)}
                 style={{ width: '100%' }}
               >
-                {PROVIDER_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
+                {groupedTemplates.map(([group, items]) => (
+                  <optgroup key={group} label={group}>
+                    {items.map((tpl) => {
+                      const key = templateKey(tpl)
+                      return (
+                        <option key={key} value={key}>
+                          {templateLabel(tpl)}
+                        </option>
+                      )
+                    })}
+                  </optgroup>
+                ))}
+                <optgroup label="Raw adapter">
+                  {PROVIDER_TYPES.map((p) => (
+                    <option key={`custom:${p}`} value={`custom:${p}`}>
+                      Custom ({p})
+                    </option>
+                  ))}
+                </optgroup>
               </select>
-              <div className="channel-field-hint">Auto-fills default endpoints when selected.</div>
+              <div className="channel-field-hint">
+                {currentTemplate?.note || 'Auto-fills default endpoints when selected.'}
+              </div>
             </div>
 
-            <div>
+            <div className="channel-span-2">
               <div className="channel-field-label-row">
-                <span className="channel-field-label">Base URL (OpenAI-compatible)</span>
+                <span className="channel-field-label">Base URL</span>
                 {currentTemplate && (
                   form.base_url !== currentTemplate.base_url ||
+                  form.responses_base_url !== (currentTemplate.responses_base_url ?? '') ||
                   form.anthropic_base_url !== (currentTemplate.anthropic_base_url ?? '')
                 ) && (
                   <button type="button" className="channel-inline-link" onClick={applyDefaults}>
@@ -1014,24 +1255,154 @@ function ChannelEditor({
               <input
                 className="input"
                 value={form.base_url}
-                onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
+                onChange={(e) => {
+                  setForm((f) => ({ ...f, base_url: e.target.value }))
+                  if (pasteNotice) setPasteNotice(null)
+                }}
+                onBlur={(e) => handleBaseUrlNormalize(e.target.value)}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text')
+                  if (pasted && normalizePastedEndpointUrl(pasted).notice) {
+                    e.preventDefault()
+                    handleBaseUrlNormalize(pasted)
+                  }
+                }}
                 placeholder={currentTemplate?.base_url || 'https://api.example.com/v1'}
                 style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
               />
-            </div>
+              {pasteNotice && (
+                <div className={`channel-paste-notice is-${pasteNotice.kind}`}>
+                  <span>{pasteNotice.text}</span>
+                  <button
+                    type="button"
+                    className="channel-inline-link"
+                    onClick={() => setPasteNotice(null)}
+                    aria-label="Dismiss notice"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
-            <div>
-              <div className="channel-field-label-row">
-                <span className="channel-field-label">Anthropic base URL (optional)</span>
+              {/* Live resolved endpoint preview */}
+              {form.base_url.trim() && (() => {
+                const hasRespOverride = Boolean(form.responses_base_url.trim())
+                const respOk = channelSupportsResponses(form.provider_type, form.responses_base_url)
+                const chatOk = form.provider_type !== 'anthropic'
+                const hasAnthOverride = Boolean(form.anthropic_base_url.trim())
+                const anthNative = form.provider_type === 'anthropic' || hasAnthOverride
+                const chatResolved = chatOk
+                  ? resolvePreviewUrl(form.base_url, 'v1/chat/completions', form.provider_type, 'chat')
+                  : ''
+                const respResolved = respOk
+                  ? resolvePreviewUrl(
+                    hasRespOverride ? form.responses_base_url : form.base_url,
+                    'v1/responses',
+                    form.provider_type,
+                    'responses',
+                  )
+                  : ''
+                const anthResolved = anthNative
+                  ? resolvePreviewUrl(
+                    hasAnthOverride ? form.anthropic_base_url : form.base_url,
+                    'v1/messages',
+                    form.provider_type,
+                    'anthropic',
+                  )
+                  : ''
+                return (
+                  <div className="channel-url-preview" aria-label="Resolved upstream URLs">
+                    <div className="channel-url-preview-row">
+                      <span className="channel-url-preview-label">Chat</span>
+                      <span className={`channel-pill ${chatOk ? 'is-ok' : 'is-muted'}`}>
+                        {chatOk ? 'Passthrough' : 'Unsupported'}
+                      </span>
+                      <span className="channel-url-preview-url" title={chatResolved || undefined}>
+                        {chatOk ? `POST ${chatResolved}` : 'Anthropic adapter does not serve /v1/chat/completions'}
+                      </span>
+                    </div>
+                    <div className="channel-url-preview-row">
+                      <span className="channel-url-preview-label">Responses</span>
+                      <span className={`channel-pill ${respOk ? (hasRespOverride ? 'is-info' : 'is-ok') : 'is-err'}`}>
+                        {respOk ? (hasRespOverride ? 'Separate URL' : 'Reuses Base') : 'Rejected'}
+                      </span>
+                      <span className="channel-url-preview-url" title={respResolved || undefined}>
+                        {respOk
+                          ? `POST ${respResolved}`
+                          : 'Set Responses base URL below to opt in (same-protocol only)'}
+                      </span>
+                    </div>
+                    <div className="channel-url-preview-row">
+                      <span className="channel-url-preview-label">Anthropic</span>
+                      <span className={`channel-pill ${anthNative ? 'is-ok' : 'is-warn'}`}>
+                        {anthNative ? 'Native' : 'Bridged to Chat'}
+                      </span>
+                      <span className="channel-url-preview-url" title={anthResolved || chatResolved || undefined}>
+                        {anthNative ? `POST ${anthResolved}` : `Translated → POST ${chatResolved}`}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })()}
+
+              {/* Collapsible protocol-specific overrides */}
+              <div className="channel-adv-urls">
+                <button
+                  type="button"
+                  className="channel-adv-urls-toggle"
+                  aria-expanded={advUrlsOpen}
+                  onClick={() => setAdvUrlsOpen((v) => !v)}
+                >
+                  <span className="channel-adv-urls-title">
+                    <span aria-hidden>{advUrlsOpen ? '▾' : '▸'}</span>
+                    Protocol-specific URLs (optional)
+                  </span>
+                  <span className="channel-adv-urls-badges">
+                    {form.responses_base_url.trim() ? (
+                      <span className="channel-pill is-info">Responses override</span>
+                    ) : channelSupportsResponses(form.provider_type, '') ? (
+                      <span className="channel-pill is-muted">Responses: Base URL</span>
+                    ) : null}
+                    {form.anthropic_base_url.trim() && (
+                      <span className="channel-pill is-ok">Anthropic override</span>
+                    )}
+                  </span>
+                </button>
+                {advUrlsOpen && (
+                  <div className="channel-adv-urls-body">
+                    <div>
+                      <div className="channel-field-label-row">
+                        <span className="channel-field-label">Responses base URL</span>
+                      </div>
+                      <input
+                        className="input"
+                        value={form.responses_base_url}
+                        onChange={(e) => setForm((f) => ({ ...f, responses_base_url: e.target.value }))}
+                        placeholder={currentTemplate?.responses_base_url || 'Leave blank to reuse Base URL'}
+                        style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
+                      />
+                      <div className="channel-field-hint">
+                        Only set if <code className="mono">/v1/responses</code> uses a different URL (e.g. Z.AI <code className="mono">https://api.z.ai/api/v1</code>).
+                      </div>
+                    </div>
+                    <div>
+                      <div className="channel-field-label-row">
+                        <span className="channel-field-label">Anthropic base URL</span>
+                      </div>
+                      <input
+                        className="input"
+                        value={form.anthropic_base_url}
+                        onChange={(e) => setForm((f) => ({ ...f, anthropic_base_url: e.target.value }))}
+                        placeholder={currentTemplate?.anthropic_base_url || 'https://api.example.com/anthropic'}
+                        style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
+                      />
+                      <div className="channel-field-hint">
+                        Set if <code className="mono">/v1/messages</code> runs on a separate URL.
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
-              <input
-                className="input"
-                value={form.anthropic_base_url}
-                onChange={(e) => setForm((f) => ({ ...f, anthropic_base_url: e.target.value }))}
-                placeholder={currentTemplate?.anthropic_base_url || 'https://api.example.com/anthropic'}
-                style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
-              />
-              <div className="channel-field-hint">Set if /v1/messages runs on a separate URL.</div>
             </div>
 
             <div>
@@ -1122,6 +1493,18 @@ function ChannelEditor({
               </div>
             </div>
             <div className="channel-section-actions">
+              <label
+                className="channel-probe-toggle"
+                title="Also send a minimal POST /v1/responses probe when testing a model (automatically enabled when Responses base URL is set)"
+              >
+                <input
+                  type="checkbox"
+                  checked={probeResponses || Boolean(form.responses_base_url.trim())}
+                  disabled={Boolean(form.responses_base_url.trim())}
+                  onChange={(e) => setProbeResponses(e.target.checked)}
+                />
+                <span>Probe Responses</span>
+              </label>
               {testableUnverifiedRows.length > 0 && (
                 <button
                   type="button"
@@ -1313,7 +1696,13 @@ function ChannelEditor({
                     </span>
                     <span className="channel-test-meta">
                       {[
-                        r.kind === 'models' ? 'GET /models' : r.kind === 'chat' ? '1-token chat' : null,
+                        r.kind === 'models'
+                          ? 'GET /models'
+                          : r.kind === 'responses'
+                            ? 'minimal /responses'
+                            : r.kind === 'chat'
+                              ? '1-token chat'
+                              : null,
                         r.status ? `HTTP ${r.status}` : null,
                         r.latency_ms !== undefined ? `${r.latency_ms} ms` : null,
                       ].filter(Boolean).join(' · ')}
@@ -1569,10 +1958,18 @@ export default function ChannelsPage() {
 
   function openCreate() {
     const base = emptyForm()
-    const tpl = templates.find((t) => t.provider_type === base.provider_type)
+    const tpl = templates.find((t) => templateKey(t) === 'openai')
+      ?? templates.find((t) => t.provider_type === base.provider_type)
     setEditorMode('create')
     setEditorInitial(tpl
-      ? { ...base, base_url: tpl.base_url, anthropic_base_url: tpl.anthropic_base_url ?? '' }
+      ? {
+        ...base,
+        preset_key: templateKey(tpl),
+        provider_type: tpl.provider_type,
+        base_url: tpl.base_url,
+        anthropic_base_url: tpl.anthropic_base_url ?? '',
+        responses_base_url: tpl.responses_base_url ?? '',
+      }
       : base)
     setEditingName(null)
     setEditorError(undefined)
@@ -1581,7 +1978,7 @@ export default function ChannelsPage() {
 
   function openEdit(ch: AdminChannel) {
     setEditorMode('edit')
-    setEditorInitial(channelToForm(ch))
+    setEditorInitial(channelToForm(ch, templates))
     setEditingName(ch.name)
     setEditorError(undefined)
     setEditorOpen(true)
@@ -1597,6 +1994,7 @@ export default function ChannelsPage() {
         base_url: form.base_url.trim(),
         api_key: form.api_key,
         anthropic_base_url: form.anthropic_base_url.trim() || null,
+        responses_base_url: form.responses_base_url.trim() || null,
         models,
         model_map: Object.keys(model_map).length ? model_map : null,
         pricing: form.pricing || null,
@@ -1613,6 +2011,10 @@ export default function ChannelsPage() {
       const newAnthropic = form.anthropic_base_url.trim() || null
       if (newAnthropic !== (original.anthropic_base_url ?? null)) {
         body.anthropic_base_url = newAnthropic
+      }
+      const newResponses = form.responses_base_url.trim() || null
+      if (newResponses !== (original.responses_base_url ?? null)) {
+        body.responses_base_url = newResponses
       }
       if (!form.keep_existing_key && form.api_key) {
         body.api_key = form.api_key
@@ -1727,6 +2129,11 @@ export default function ChannelsPage() {
                                 <div className="channel-name" title={ch.name}>{ch.name}</div>
                                 <div className="channel-meta">
                                   <span>{ch.provider_type}</span>
+                                  {channelSupportsResponses(ch.provider_type, ch.responses_base_url ?? '') && (
+                                    <span className="channel-cap-pill is-resp" title={ch.responses_base_url ? 'Dedicated Responses API endpoint' : 'Reuses base URL for /v1/responses'}>
+                                      Responses
+                                    </span>
+                                  )}
                                   {ch.anthropic_base_url && (
                                     <span className="channel-dual" title="OpenAI-compatible and Anthropic endpoints">Dual</span>
                                   )}
@@ -1735,9 +2142,12 @@ export default function ChannelsPage() {
                             </div>
                           </td>
                           <td>
-                            {ch.base_url || ch.anthropic_base_url ? (
+                            {ch.base_url || ch.anthropic_base_url || ch.responses_base_url ? (
                               <div className="channel-endpoints">
-                                {ch.base_url && <EndpointLine label="OpenAI" url={ch.base_url} />}
+                                {ch.base_url && <EndpointLine label="Base" url={ch.base_url} />}
+                                {ch.responses_base_url && (
+                                  <EndpointLine label="Responses" url={ch.responses_base_url} />
+                                )}
                                 {ch.anthropic_base_url && (
                                   <EndpointLine label="Anthropic" url={ch.anthropic_base_url} />
                                 )}

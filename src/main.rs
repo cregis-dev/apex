@@ -20,6 +20,7 @@ mod metrics;
 mod middleware;
 mod providers;
 mod request_hash;
+mod responses_state;
 mod router_selector;
 mod server;
 mod service;
@@ -141,6 +142,7 @@ fn channel_public_json(channel: &Channel) -> Value {
         "provider_type": channel.provider_type,
         "base_url": channel.base_url,
         "anthropic_base_url": channel.anthropic_base_url,
+        "responses_base_url": channel.responses_base_url,
         "has_api_key": !channel.api_key.is_empty(),
         "headers": channel.headers,
         "model_map": channel.model_map,
@@ -660,6 +662,8 @@ struct ChannelAddArgs {
     api_key: Option<String>,
     #[arg(long)]
     anthropic_base_url: Option<String>,
+    #[arg(long)]
+    responses_base_url: Option<String>,
     #[arg(long = "header")]
     headers: Vec<String>,
     #[arg(long = "model-map")]
@@ -688,6 +692,8 @@ struct ChannelUpdateArgs {
     api_key: Option<String>,
     #[arg(long)]
     anthropic_base_url: Option<String>,
+    #[arg(long)]
+    responses_base_url: Option<String>,
     #[arg(long = "header")]
     headers: Vec<String>,
     #[arg(long = "model-map")]
@@ -700,6 +706,8 @@ struct ChannelUpdateArgs {
     clear_model_map: bool,
     #[arg(long)]
     clear_anthropic_base_url: bool,
+    #[arg(long)]
+    clear_responses_base_url: bool,
     #[arg(long)]
     clear_timeouts: bool,
     #[arg(long)]
@@ -1455,12 +1463,16 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 .clone()
                 .unwrap_or_else(|| default_base_url.clone());
 
-            // 3. Anthropic Base URL
+            // 3. Anthropic & Responses Base URL
             let anthropic_base_url = args.anthropic_base_url.clone().or_else(|| {
                 template
                     .and_then(|t| t.anthropic_base_url.clone())
                     .or_else(|| get_default_anthropic_base_url(&provider).map(|s| s.to_string()))
             });
+            let responses_base_url = args
+                .responses_base_url
+                .clone()
+                .or_else(|| template.and_then(|t| t.responses_base_url.clone()));
 
             // 4. Input API Key
             let api_key = match &args.api_key {
@@ -1523,6 +1535,7 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 base_url,
                 api_key,
                 anthropic_base_url,
+                responses_base_url,
                 headers,
                 model_map,
                 models,
@@ -1610,6 +1623,12 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                             .anthropic_base_url = Some(default);
                     }
                 }
+
+                // Responses Base URL
+                if args.responses_base_url.is_none() && !args.clear_responses_base_url {
+                    std::sync::Arc::make_mut(&mut config.channels)[channel_idx]
+                        .responses_base_url = template.and_then(|t| t.responses_base_url.clone());
+                }
             }
 
             let channel = &mut std::sync::Arc::make_mut(&mut config.channels)[channel_idx];
@@ -1624,6 +1643,11 @@ fn handle_channel_command(cli: &Cli, command: &ChannelCommand) -> anyhow::Result
                 channel.anthropic_base_url = None;
             } else if let Some(url) = &args.anthropic_base_url {
                 channel.anthropic_base_url = Some(url.clone());
+            }
+            if args.clear_responses_base_url {
+                channel.responses_base_url = None;
+            } else if let Some(url) = &args.responses_base_url {
+                channel.responses_base_url = Some(url.clone());
             }
             if args.clear_headers {
                 channel.headers = None;
@@ -2294,6 +2318,8 @@ struct ProviderTemplate {
     provider_type: String,
     base_url: String,
     anthropic_base_url: Option<String>,
+    #[serde(default)]
+    responses_base_url: Option<String>,
 }
 
 fn load_provider_templates() -> anyhow::Result<Vec<ProviderTemplate>> {

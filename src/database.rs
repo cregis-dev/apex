@@ -210,6 +210,19 @@ impl Database {
                 expires_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS response_routes (
+                team_id TEXT NOT NULL,
+                response_id TEXT NOT NULL,
+                router TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                model TEXT NOT NULL,
+                session_key TEXT,
+                created_at INTEGER NOT NULL,
+                last_accessed_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (team_id, response_id)
+            );
+
             -- Hourly pre-aggregation of usage_records for behavior baselines
             -- (per member+model+channel). `group` is intentionally absent: it is
             -- a mutable config attribute resolved at read time, not baked into
@@ -237,6 +250,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_metrics_fallbacks_timestamp ON metrics_fallbacks(timestamp);
             CREATE INDEX IF NOT EXISTS idx_metrics_latency_timestamp ON metrics_latency(timestamp);
             CREATE INDEX IF NOT EXISTS idx_gemini_replay_expires_at ON gemini_replay_turns(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_response_routes_expires_at ON response_routes(expires_at);
             CREATE INDEX IF NOT EXISTS idx_rollup_team_bucket ON usage_rollup(team_id, bucket_start);
             ",
         )?;
@@ -375,6 +389,15 @@ impl Database {
             )?;
             deleted += removed as u64;
         }
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let expired_routes = conn
+            .execute(
+                "DELETE FROM response_routes WHERE expires_at <= ?1",
+                params![now_ts],
+            )
+            .unwrap_or(0);
+        deleted += expired_routes as u64;
 
         // Reclaim freed pages without a full-file rewrite (needs auto_vacuum=
         // INCREMENTAL, which a one-time VACUUM activates on pre-existing DBs),
@@ -780,6 +803,99 @@ impl Database {
             params![cache_key, now, expires_at],
         );
         Some(row)
+    }
+
+    pub fn upsert_response_route(&self, record: &ResponseRouteRecord, ttl: Duration) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let expires_at = now.saturating_add(ttl.as_secs().min(i64::MAX as u64) as i64);
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("{}", e))?;
+        conn.execute(
+            "INSERT INTO response_routes (
+                team_id, response_id, router, channel, model, session_key,
+                created_at, last_accessed_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(team_id, response_id) DO UPDATE SET
+                router = excluded.router,
+                channel = excluded.channel,
+                model = excluded.model,
+                session_key = excluded.session_key,
+                last_accessed_at = excluded.last_accessed_at,
+                expires_at = excluded.expires_at",
+            params![
+                record.team_id,
+                record.response_id,
+                record.router,
+                record.channel,
+                record.model,
+                record.session_key,
+                now,
+                now,
+                expires_at,
+            ],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM response_routes WHERE expires_at <= ?1",
+            params![now],
+        );
+        Ok(())
+    }
+
+    pub fn get_response_route(
+        &self,
+        team_id: &str,
+        response_id: &str,
+        ttl: Duration,
+    ) -> Result<Option<ResponseRouteRecord>> {
+        let now = chrono::Utc::now().timestamp();
+        let expires_at = now.saturating_add(ttl.as_secs().min(i64::MAX as u64) as i64);
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("{}", e))?;
+        let row = conn
+            .query_row(
+                "SELECT team_id, response_id, router, channel, model, session_key
+                 FROM response_routes
+                 WHERE team_id = ?1 AND response_id = ?2 AND expires_at > ?3",
+                params![team_id, response_id, now],
+                |row| {
+                    Ok(ResponseRouteRecord {
+                        team_id: row.get(0)?,
+                        response_id: row.get(1)?,
+                        router: row.get(2)?,
+                        channel: row.get(3)?,
+                        model: row.get(4)?,
+                        session_key: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            let _ = conn.execute(
+                "UPDATE response_routes
+                 SET last_accessed_at = ?3, expires_at = ?4
+                 WHERE team_id = ?1 AND response_id = ?2",
+                params![team_id, response_id, now, expires_at],
+            );
+        }
+        Ok(row)
+    }
+
+    pub fn delete_response_route(&self, team_id: &str, response_id: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("{}", e))?;
+        conn.execute(
+            "DELETE FROM response_routes WHERE team_id = ?1 AND response_id = ?2",
+            params![team_id, response_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn cleanup_expired_response_routes(&self) -> Result<usize> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("{}", e))?;
+        let deleted = conn.execute(
+            "DELETE FROM response_routes WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(deleted)
     }
 
     // Query methods for dashboard
@@ -1907,6 +2023,16 @@ pub struct FilterOptions {
 pub struct GeminiReplayTurnRecord {
     pub assistant_content_json: String,
     pub prior_messages_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseRouteRecord {
+    pub team_id: String,
+    pub response_id: String,
+    pub router: String,
+    pub channel: String,
+    pub model: String,
+    pub session_key: Option<String>,
 }
 
 #[allow(dead_code)]

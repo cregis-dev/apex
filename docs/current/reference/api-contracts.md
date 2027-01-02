@@ -10,6 +10,11 @@ Apex Gateway 提供以下 API 端点：
 | 端点 | 方法 | 说明 | 认证 |
 |------|------|------|------|
 | `/v1/chat/completions` | POST | OpenAI 兼容聊天接口 | Required |
+| `/v1/responses` | POST | OpenAI Responses API 同协议转发（含 `/responses`） | Required |
+| `/v1/responses/input_tokens` | POST | Responses API 输入 token 计算（含 `/responses/input_tokens`） | Required |
+| `/v1/responses/:response_id` | GET/DELETE | 查询/删除已存储响应（按团队隔离，路由至源渠道） | Required |
+| `/v1/responses/:response_id/cancel` | POST | 取消后台响应（路由至源渠道） | Required |
+| `/v1/responses/:response_id/input_items` | GET | 查询响应输入项（路由至源渠道） | Required |
 | `/v1/messages` | POST | Anthropic 兼容接口 | Required |
 | `/v1/models` | GET | 可用模型列表 | Required |
 | `/api/usage` | GET | Usage 记录查询 | Required |
@@ -101,6 +106,25 @@ Content-Type: application/json
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `stream` | boolean | 是否流式输出 (也可以在 body 中指定) |
+
+---
+
+### POST /v1/responses（及子端点）
+
+OpenAI Responses API 同协议透传入口（同时提供无 `/v1` 前缀兼容路径）。
+
+- **请求体转换边界**：仅执行 `model_map` 替换，**不注入** `stream_options.include_usage`；不对 `anthropic` / `gemini` / `jina`（未配置 `responses_base_url`）执行隐式跨协议转换，直接返回 `400`。
+- **上游地址选择**：优先使用 `channel.responses_base_url`，否则复用 `channel.base_url`（`deepseek` 无版本后缀时自动映射为 `/responses`；含版本后缀如 `/v3` 时自动去重为 `/v3/responses`）。
+- **状态与租户隔离**：成功响应后在 SQLite `response_routes` 表（+ 内存缓存，默认 7 天滑动 TTL）记录 `(team_id, response_id) -> (router, channel, model, session_key)`。
+  - 后续 `POST /v1/responses` 若携带 `previous_response_id`，自动粘性置顶源渠道并继承 `session_key`。
+  - `GET/DELETE /v1/responses/:response_id`、`POST /v1/responses/:response_id/cancel`、`GET /v1/responses/:response_id/input_items` 按当前团队归属校验后直达源渠道；其他团队访问或缓存过期返回 `404`。
+  - `DELETE` 上游返回 2xx 后自动清除路由缓存。
+- **用量与缓存记账**：解析非流式 `usage` 与流式 `response.completed` / `response.incomplete` / `response.failed` 的 `response.usage`，并将 `input_tokens_details.cached_tokens` 从 `input_tokens` 中剥离计入 `cache_read_tokens`。
+
+### Admin Channel 接口扩展
+
+- `GET/POST/PATCH /admin/channels` 新增可选字段 `responses_base_url`（校验规则同 `anthropic_base_url`；`PATCH` 传 `null` 可清除）。
+- `POST /admin/channel-test` 新增可选字段 `responses_base_url` 与 `test_responses: boolean`；携带 `model` 且配置了 `responses_base_url` 或 `test_responses: true` 时，并发发送最小 `POST /v1/responses` 探针（`max_output_tokens: 16`），返回 `protocol: "responses"`、`kind: "responses"` 结果。复用 `known_origins` 校验，防止已保存 API Key 外发到未授权域名。
 
 ---
 

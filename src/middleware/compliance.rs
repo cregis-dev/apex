@@ -37,6 +37,12 @@ pub async fn compliance_middleware(
         }
     } else if path == "/v1/messages" || path == "/messages" {
         RouteKind::Anthropic
+    } else if path == "/v1/responses"
+        || path == "/responses"
+        || path.starts_with("/v1/responses/")
+        || path.starts_with("/responses/")
+    {
+        RouteKind::OpenaiResponses
     } else {
         RouteKind::Openai
     };

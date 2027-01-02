@@ -246,6 +246,7 @@ Channels 定义上游 LLM 提供商的连接配置。
 | `base_url` | string | 是 | API 基础 URL |
 | `api_key` | string | 是 | API Key，支持环境变量 `${VAR_NAME}` |
 | `anthropic_base_url` | string | 否 | 该 provider 在 Anthropic 协议下使用的基础 URL。适用于原生同时支持 OpenAI / Anthropic 协议的 provider，如 `deepseek`, `moonshot`, `minimax`, `ollama`, `openrouter`, `zai`。`zai` 推荐使用 OpenAI URL `https://api.z.ai/api/coding/paas/v4` 和 Anthropic URL `https://api.z.ai/api/anthropic` |
+| `responses_base_url` | string | 否 | 该 provider 在 OpenAI Responses API（`/v1/responses*`）下使用的基础 URL。留空时复用 `base_url`。当上游 Responses 路径与 Chat 不同（例如 Z.AI Coding Plan 的 Chat 在 `/api/coding/paas/v4`，而 Responses 在 `https://api.z.ai/api/v1`）时配置；同时显式配置后可为原生不支持的 `provider_type` 开启同协议转发 |
 | `headers` | object | 否 | 自定义 HTTP 头 |
 | `model_map` | object | 否 | 模型映射：key = 请求模型名，value = 实际提供商模型 |
 | `timeouts` | object | 否 | 通道级别超时覆盖 |
