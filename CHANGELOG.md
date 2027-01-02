@@ -11,6 +11,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rule-based routing with content filtering
 - PII masking engine for data compliance
 
+## [0.18.0] - 2027-01-02
+
+Adds first-class, same-protocol OpenAI Responses API forwarding (including
+stateful sub-resource endpoints) and simplifies Channel upstream configuration
+with grouped vendor presets, live resolved endpoint previews, and smart URL
+normalization.
+
+### Added
+- **Same-protocol OpenAI Responses API & stateful sub-endpoints.** Introduced
+  `RouteKind::OpenaiResponses` and `channel_supports_responses` (#89) with
+  `POST /v1/responses`, `POST /v1/responses/input_tokens`, and stateful
+  sub-resource routes (`GET/DELETE /v1/responses/:response_id`,
+  `POST /v1/responses/:response_id/cancel`,
+  `GET /v1/responses/:response_id/input_items`) plus non-`/v1` compatibility
+  aliases. Added a tenant-isolated memory + SQLite `response_routes` store
+  (`src/responses_state.rs`, default 7-day sliding TTL) to pin
+  `previous_response_id` follow-ups and sub-resource calls to the originating
+  channel, re-check team router/model policy against live config, and evict
+  cached routes on successful `DELETE`. Non-Responses native channels
+  (`anthropic`, `gemini`, `jina`) without `responses_base_url` are rejected
+  with HTTP `400` rather than silently translated.
+- **Per-channel `responses_base_url` & grouped vendor presets.** Added optional
+  `Channel.responses_base_url` across config, `/admin/channels` CRUD,
+  `/admin/channel-test` (using `max_output_tokens: 16` and reusing
+  `known_origins` / SSRF checks), and CLI (`--responses-base-url` /
+  `--clear-responses-base-url`) (#89). Extended `providers.json` with grouped
+  presets (`Global`, `China Cloud`, `Local & Custom`), including `xai`,
+  Alibaba Bailian (Intl/CN), Volcengine Ark, Tencent Cloud TokenHub,
+  self-hosted vLLM, and `zai` (`https://api.z.ai/api/v1`), while preserving
+  canonical first-match template order for CLI compatibility.
+- **Operations rollout guide & API/config docs.** Added
+  `docs/current/guides/responses-api-rollout.md` and updated
+  `docs/index.md`, `docs/current/reference/config-reference.md`, and
+  `docs/current/reference/api-contracts.md` (#89).
+
+### Changed
+- **Simplified Control Plane Channel upstream editor.** Replaced the flat
+  provider dropdown with a grouped `<select>` preset picker displaying the
+  underlying `provider_type` (#89). Consolidated URL inputs around a single
+  primary `Base URL` with paste/blur suffix normalization (including Z.AI
+  `/paas/v4/responses` auto-correction), a live resolved endpoint preview
+  (`Chat`, `Responses`, `Anthropic`), a collapsible
+  `Protocol-specific URLs (optional)` section, a `Probe Responses` toggle
+  (disabled when unsupported), and `Responses` badges/endpoint lines on the
+  Channels table.
+
+### Fixed
+- **Responses streaming HTTP 400, usage/cache accounting, and double-billing.**
+  Stopped injecting `stream_options.include_usage` on Responses requests across
+  all adapters (#89). Updated `usage.rs` to log `protocol = "openai_responses"`,
+  capture `response_id` on `response.created` / non-streaming responses, parse
+  nested `response.usage` on `response.completed` / `incomplete` / `failed`,
+  peel `input_tokens_details.cached_tokens` out of `input_tokens` into
+  `cache_read_tokens` without changing Anthropic semantics, recognize reasoning
+  delta events for TTFT, and emit Responses SSE `event: error` on stream
+  failure. Added `TelemetryContext.skip_token_usage` so `GET /v1/responses/:id`
+  and `POST .../cancel` do not double-bill echoed `usage` snapshots. Updated
+  `request_hash` and `session_key` for `instructions`, `input`,
+  `previous_response_id`, and `conversation`, and tightened
+  `validate_response_id` to reject `.`, `..`, and non-`[A-Za-z0-9._:-]`
+  characters.
+- **Pure-Anthropic channel probe guard.** Skipped Responses probing on
+  `ProviderType::Anthropic` channels without `responses_base_url` in
+  `POST /admin/channel-test` (#89).
+
 ## [0.17.1] - 2027-01-01
 
 Refactors the Control Plane **Models** page to list concrete models configured
