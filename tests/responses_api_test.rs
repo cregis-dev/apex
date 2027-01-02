@@ -231,8 +231,17 @@ async fn spawn_mock_responses_upstream(
                     (
                         StatusCode::OK,
                         [("content-type", "application/json")],
-                        json!({"id": response_id, "object": "response", "status": "completed"})
-                            .to_string(),
+                        json!({
+                            "id": response_id,
+                            "object": "response",
+                            "status": "completed",
+                            "usage": {
+                                "input_tokens": 120,
+                                "input_tokens_details": { "cached_tokens": 80 },
+                                "output_tokens": 18
+                            }
+                        })
+                        .to_string(),
                     )
                 }
             })
@@ -267,7 +276,16 @@ async fn spawn_mock_responses_upstream(
                     (
                         StatusCode::OK,
                         [("content-type", "application/json")],
-                        json!({"id": response_id, "status": "cancelled"}).to_string(),
+                        json!({
+                            "id": response_id,
+                            "status": "cancelled",
+                            "usage": {
+                                "input_tokens": 120,
+                                "input_tokens_details": { "cached_tokens": 80 },
+                                "output_tokens": 18
+                            }
+                        })
+                        .to_string(),
                     )
                 }
             }),
@@ -479,6 +497,38 @@ async fn responses_api_streaming_usage_stateful_lifecycle_and_tenant_isolation()
         assert_eq!(last.tag, "ch-a");
         assert_eq!(last.method, method);
         assert_eq!(last.path, uri);
+    }
+
+    // Verify GET /v1/responses/:id and POST .../cancel did NOT double-bill usage
+    // even though the upstream echoed the original `usage` snapshot.
+    let (after_sub, _) = state
+        .database
+        .get_usage_records(Some("team-a"), None, None, None, None, None, None, 20, 0)
+        .unwrap();
+    for rec in &after_sub {
+        if matches!(
+            rec.endpoint.as_deref(),
+            Some("GET /v1/responses/resp_a_1" | "POST /v1/responses/resp_a_1/cancel")
+        ) {
+            assert_eq!(
+                rec.input_tokens,
+                0,
+                "must not re-bill {}",
+                rec.endpoint.as_deref().unwrap_or("")
+            );
+            assert_eq!(
+                rec.output_tokens,
+                0,
+                "must not re-bill {}",
+                rec.endpoint.as_deref().unwrap_or("")
+            );
+            assert_eq!(
+                rec.cache_read_tokens,
+                0,
+                "must not re-bill {}",
+                rec.endpoint.as_deref().unwrap_or("")
+            );
+        }
     }
 
     // 4. Tenant isolation: team-b gets 404 for team-a's response_id.

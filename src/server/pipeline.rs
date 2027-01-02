@@ -769,6 +769,7 @@ pub(super) async fn process_request(
                                 upstream_model: effective_model.clone(),
                                 attempt_count: total_attempts,
                                 response_route_hook,
+                                skip_token_usage: false,
                             },
                         )
                         .await;
@@ -1326,6 +1327,7 @@ pub(super) async fn process_gemini_native_direct_pass(
             upstream_model: Some(routing_model.clone()),
             attempt_count: 1,
             response_route_hook: None,
+            skip_token_usage: false,
         },
     )
     .await;
@@ -1632,6 +1634,9 @@ pub(super) async fn process_openai_responses_item(
             upstream_model: None,
             attempt_count: 1,
             response_route_hook: None,
+            // Sub-resource reads/cancels return already-billed `usage` snapshots;
+            // skip token extraction so we never double-charge records or quotas.
+            skip_token_usage: true,
         },
     )
     .await

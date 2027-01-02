@@ -34,6 +34,9 @@ pub struct TelemetryContext {
     pub upstream_model: Option<String>,
     pub attempt_count: u32,
     pub response_route_hook: Option<ResponseRouteHook>,
+    /// Skip token/cache usage extraction (for read/cancel sub-resource calls
+    /// that echo an already-billed `usage` snapshot).
+    pub skip_token_usage: bool,
 }
 
 pub struct UsageLogger {
@@ -230,6 +233,7 @@ struct UsageTrackerState {
     route: RouteKind,
     response_route_hook: Option<ResponseRouteHook>,
     recorded_response_id: Option<String>,
+    skip_token_usage: bool,
 }
 
 impl UsageTrackerState {
@@ -281,6 +285,7 @@ impl UsageTrackerState {
             route: RouteKind::Openai,
             response_route_hook: None,
             recorded_response_id: None,
+            skip_token_usage: false,
         }
     }
 
@@ -434,6 +439,9 @@ impl UsageTrackerState {
 
     fn extract_usage(&mut self, json: &Value) {
         self.maybe_record_response_route(json);
+        if self.skip_token_usage {
+            return;
+        }
         let is_responses = matches!(self.route, RouteKind::OpenaiResponses);
 
         // OpenAI / Generic / Anthropic message_delta / non-streaming Responses API
@@ -1046,6 +1054,7 @@ pub async fn wrap_response_with_telemetry(
         tracker.attempt_count = attempt_count;
         tracker.route = route;
         tracker.response_route_hook = telemetry.response_route_hook;
+        tracker.skip_token_usage = telemetry.skip_token_usage;
         let state = Arc::new(Mutex::new(tracker));
         let stream = body.into_data_stream();
         let usage_stream = UsageStream {
@@ -1133,6 +1142,7 @@ pub async fn wrap_response_with_telemetry(
         state.attempt_count = attempt_count;
         state.route = route;
         state.response_route_hook = telemetry.response_route_hook;
+        state.skip_token_usage = telemetry.skip_token_usage;
 
         if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
             state.extract_usage(&json);

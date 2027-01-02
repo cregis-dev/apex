@@ -23,12 +23,12 @@ pub fn validate_response_id(id: &str) -> Result<(), &'static str> {
     if id.len() > MAX_RESPONSE_ID_LEN {
         return Err("response_id exceeds maximum length");
     }
-    if id.contains("..") {
-        return Err("response_id must not contain '..'");
+    if id == "." || id.contains("..") {
+        return Err("response_id must not contain path traversal segments");
     }
-    if id
-        .chars()
-        .any(|c| matches!(c, '/' | '\\') || c.is_whitespace() || c.is_control())
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
         return Err("response_id contains invalid characters");
     }
@@ -138,9 +138,13 @@ mod tests {
         assert!(validate_response_id("resp_abc123").is_ok());
         assert!(validate_response_id("resp-1.2_3").is_ok());
         assert!(validate_response_id("").is_err());
+        assert!(validate_response_id(".").is_err());
         assert!(validate_response_id("../secret").is_err());
         assert!(validate_response_id("a/b").is_err());
         assert!(validate_response_id("a\\b").is_err());
+        assert!(validate_response_id("resp?a=1").is_err());
+        assert!(validate_response_id("resp#frag").is_err());
+        assert!(validate_response_id("resp%2f1").is_err());
         assert!(validate_response_id("resp 1").is_err());
         assert!(validate_response_id("resp\n1").is_err());
         assert!(validate_response_id(&"x".repeat(MAX_RESPONSE_ID_LEN + 1)).is_err());

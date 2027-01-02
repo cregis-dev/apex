@@ -279,13 +279,18 @@ pub(crate) async fn handle_admin_channel_test(
         AdminPrincipal::Open => "open mode".to_string(),
     };
     tracing::info!(
-        "Channel test by {}: channel={} stored_key={} base_url={} anthropic_base_url={}",
+        "Channel test by {}: channel={} stored_key={} base_url={} anthropic_base_url={} responses_base_url={}",
         who,
         channel.name,
         uses_stored_key,
         display_url_str(&channel.base_url),
         channel
             .anthropic_base_url
+            .as_deref()
+            .map(display_url_str)
+            .unwrap_or_default(),
+        channel
+            .responses_base_url
             .as_deref()
             .map(display_url_str)
             .unwrap_or_default()
@@ -315,14 +320,21 @@ pub(crate) async fn handle_admin_channel_test(
         let responses_probe = async {
             match model.as_deref() {
                 Some(m) => {
-                    probe(
-                        &state,
-                        &channel,
-                        &secrets,
-                        RouteKind::OpenaiResponses,
-                        Some(m),
-                    )
-                    .await
+                    if !crate::providers::channel_supports_responses(&channel) {
+                        ProbeResult::skipped(
+                            "responses",
+                            "Channel does not support OpenAI Responses API without responses_base_url.",
+                        )
+                    } else {
+                        probe(
+                            &state,
+                            &channel,
+                            &secrets,
+                            RouteKind::OpenaiResponses,
+                            Some(m),
+                        )
+                        .await
+                    }
                 }
                 None => ProbeResult::skipped(
                     "responses",
@@ -1481,8 +1493,38 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let bad_resp = handle_admin_channel_test(State(state), bad_req).await;
+        let bad_resp = handle_admin_channel_test(State(state.clone()), bad_req).await;
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Pure Anthropic channel without responses_base_url skips Responses probe
+        //    instead of hitting upstream `/v1/responses`.
+        let anth_req = Request::builder()
+            .method("POST")
+            .uri("/admin/channel-test")
+            .header("Authorization", "Bearer admin-key")
+            .body(Body::from(
+                json!({
+                    "provider_type": "anthropic",
+                    "base_url": format!("http://{addr}/v1"),
+                    "api_key": "sk-anth-test",
+                    "model": "claude-4",
+                    "test_responses": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let anth_resp = handle_admin_channel_test(State(state), anth_req).await;
+        assert_eq!(anth_resp.status(), StatusCode::OK);
+        let anth_bytes = axum::body::to_bytes(anth_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let anth_body: Value = serde_json::from_slice(&anth_bytes).unwrap();
+        let anth_results = anth_body["results"].as_array().unwrap();
+        let anth_resp_probe = anth_results
+            .iter()
+            .find(|r| r["protocol"] == "responses")
+            .expect("skipped responses probe should be present");
+        assert_eq!(anth_resp_probe["outcome"], "skipped");
 
         server_task.abort();
     }

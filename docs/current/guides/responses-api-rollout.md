@@ -28,7 +28,7 @@
 
 ---
 
-## 二、线上升级步骤（以 `agw` 为例）
+## 二、线上升级步骤（示例）
 
 1. **备份配置与数据库**
    ```bash
@@ -52,14 +52,14 @@
 
 升级后先**无需修改**任何渠道即可保持现有 Chat/Anthropic 流量正常运行。需要开启 Responses API 时，按渠道逐一确认：
 
-| 渠道名 | `provider_type` | 当前 `base_url` | 建议配置 |
+| 示例渠道 | `provider_type` | `base_url` 示例 | 建议配置 |
 | :--- | :--- | :--- | :--- |
-| **`z.ai`** | `zai` | `https://api.z.ai/api/coding/paas/v4` | **必须配置** `responses_base_url`: `https://api.z.ai/api/v1`（历史 `/v4/responses` 和 `/v4/v1/responses` 均 404） |
-| **`Openrouter`** | `openrouter` | `https://openrouter.ai/api/v1` | 无需额外字段，自动复用 `base_url`（注意：OpenRouter 为无状态模式，不支持 `store` / `previous_response_id`） |
+| **`zai-coding`** | `zai` | `https://api.z.ai/api/coding/paas/v4` | **必须配置** `responses_base_url`: `https://api.z.ai/api/v1`（`/v4/responses` 和 `/v4/v1/responses` 会返回 404） |
+| **`openrouter`** | `openrouter` | `https://openrouter.ai/api/v1` | 无需额外字段，自动复用 `base_url`（注意：OpenRouter 为无状态模式，不支持 `store` / `previous_response_id`） |
 | **`deepseek`** | `deepseek` | `https://api.deepseek.com` | 无需额外字段，Apex `deepseek` 适配器自动映射 `/v1/responses` → `/responses`（注意：DeepSeek 为无状态模式） |
-| **`qwen-token-plan`** | `custom_dual` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | 默认复用 `base_url`；建议先用控制面「Probe Responses」实测 Token Plan 套餐域名是否开放 `/responses` |
-| **`tencent-cloud`** | `custom_dual` | `https://tokenhub-intl.tencentcloudmaas.com/plan/v3` | 默认复用 `base_url`（版本去重为 `/plan/v3/responses`）；建议先实测确认上游是否支持 |
-| **`Apex-inhouse`** | `openai` | `https://sgw.cregis.ai/v1` | 默认复用 `base_url`；取决于内部网关/vLLM 是否支持 `/v1/responses` |
+| **`bailian-intl`** | `custom_dual` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | 默认复用 `base_url`；建议先用控制面「Probe Responses」实测对应套餐域名是否开放 `/responses` |
+| **`tencent-tokenhub`** | `custom_dual` | `https://tokenhub-intl.tencentcloudmaas.com/plan/v3` | 默认复用 `base_url`（版本去重为 `/plan/v3/responses`）；建议先实测确认上游是否支持 |
+| **`self-hosted-vllm`** | `openai` | `https://internal-gateway.example.com/v1` | 默认复用 `base_url`；取决于内部网关/vLLM 是否支持 `/v1/responses` |
 
 ### 修改方式（二选一）
 

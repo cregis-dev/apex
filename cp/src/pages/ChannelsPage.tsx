@@ -48,6 +48,15 @@ function trimTrailingSlashes(url: string): string {
   return url.trim().replace(/\/+$/, '')
 }
 
+const NATIVE_ANTHROPIC_PROVIDERS: ProviderType[] = [
+  'anthropic', 'custom_dual', 'deepseek', 'moonshot',
+  'minimax', 'ollama', 'openrouter', 'zai',
+]
+
+function channelSupportsNativeAnthropic(providerType: ProviderType): boolean {
+  return NATIVE_ANTHROPIC_PROVIDERS.includes(providerType)
+}
+
 function channelSupportsResponses(
   providerType: ProviderType,
   responsesBaseUrl: string,
@@ -769,12 +778,13 @@ function ChannelEditor({
   async function probeModel(exposedId: string, upstream: string): Promise<ChannelTestResult[]> {
     const id = exposedId.trim()
     const up = upstream.trim()
+    const canProbeResponses = channelSupportsResponses(form.provider_type, form.responses_base_url)
     const body: ChannelTestRequest = {
       provider_type: form.provider_type,
       base_url: form.base_url.trim(),
       anthropic_base_url: form.anthropic_base_url.trim() || null,
       responses_base_url: form.responses_base_url.trim() || null,
-      test_responses: probeResponses || Boolean(form.responses_base_url.trim()),
+      test_responses: canProbeResponses && (probeResponses || Boolean(form.responses_base_url.trim())),
       model_map: up && up !== id ? Object.fromEntries([[id, up]]) : null,
       model: id,
     }
@@ -1290,7 +1300,7 @@ function ChannelEditor({
                 const respOk = channelSupportsResponses(form.provider_type, form.responses_base_url)
                 const chatOk = form.provider_type !== 'anthropic'
                 const hasAnthOverride = Boolean(form.anthropic_base_url.trim())
-                const anthNative = form.provider_type === 'anthropic' || hasAnthOverride
+                const anthNative = channelSupportsNativeAnthropic(form.provider_type)
                 const chatResolved = chatOk
                   ? resolvePreviewUrl(form.base_url, 'v1/chat/completions', form.provider_type, 'chat')
                   : ''
@@ -1493,18 +1503,28 @@ function ChannelEditor({
               </div>
             </div>
             <div className="channel-section-actions">
-              <label
-                className="channel-probe-toggle"
-                title="Also send a minimal POST /v1/responses probe when testing a model (automatically enabled when Responses base URL is set)"
-              >
-                <input
-                  type="checkbox"
-                  checked={probeResponses || Boolean(form.responses_base_url.trim())}
-                  disabled={Boolean(form.responses_base_url.trim())}
-                  onChange={(e) => setProbeResponses(e.target.checked)}
-                />
-                <span>Probe Responses</span>
-              </label>
+              {(() => {
+                const respSupported = channelSupportsResponses(form.provider_type, form.responses_base_url)
+                const hasOverride = Boolean(form.responses_base_url.trim())
+                return (
+                  <label
+                    className="channel-probe-toggle"
+                    title={
+                      !respSupported
+                        ? 'This provider does not support OpenAI Responses API without a Responses base URL override'
+                        : 'Also send a minimal POST /v1/responses probe when testing a model (automatically enabled when Responses base URL is set)'
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={respSupported && (probeResponses || hasOverride)}
+                      disabled={!respSupported || hasOverride}
+                      onChange={(e) => setProbeResponses(e.target.checked)}
+                    />
+                    <span>Probe Responses</span>
+                  </label>
+                )
+              })()}
               {testableUnverifiedRows.length > 0 && (
                 <button
                   type="button"
@@ -1687,7 +1707,7 @@ function ChannelEditor({
                   <div className="channel-test-head">
                     <span className={`dot ${OUTCOME_DOT[r.outcome]}`} />
                     <strong>
-                      {form.provider_type === 'anthropic' && !form.anthropic_base_url.trim()
+                      {r.protocol === 'anthropic' && form.provider_type === 'anthropic' && !form.anthropic_base_url.trim()
                         ? 'Base URL'
                         : PROTOCOL_LABEL[r.protocol]}
                     </strong>
